@@ -9,7 +9,7 @@
 > 🇨🇳 查看中文版：[README.zh-CN.md](./README.zh-CN.md)
 
 > **About this project**
-> This is a new project derived from [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline), independently modified and maintained by **gorgeous**. The original project is licensed under the MIT License; original copyright © 2025 Reborn14. See [LICENSE](./LICENSE).
+> This is a new project derived from [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline), independently modified and maintained by [**gorgeous211**](https://github.com/gorgeous211). The original project is licensed under the MIT License; original copyright © 2025 Reborn14. See [LICENSE](./LICENSE).
 
 An extension that adds an interactive timeline to your AI chat conversations. **Supports ChatGPT, DeepSeek, and Google Gemini.**
 
@@ -52,7 +52,7 @@ This derived project is not currently published on the Chrome Web Store. Install
 ## 🙏 Attribution and Acknowledgements
 
 - This project is based on [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline). Original author and copyright holder: **Reborn14** (MIT License).
-- Derived project modifications and maintenance: **gorgeous** (2026).
+- Derived project modifications and maintenance: [**gorgeous211**](https://github.com/gorgeous211) (2026).
 - The original project was inspired by the timeline navigation interface in **Google AI Studio**.
 
 ---

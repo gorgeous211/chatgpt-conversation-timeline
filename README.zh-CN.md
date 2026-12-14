@@ -9,7 +9,7 @@
 > 🇺🇸 English version available in [here](./README.md)
 
 > **项目说明**
-> 本项目是基于 [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline) 二次开发并独立维护的新项目，由 **gorgeous** 维护。原项目采用 MIT 协议，原版权归 Reborn14 所有；本项目是在其基础上的修改版本，详见 [LICENSE](./LICENSE)。
+> 本项目是基于 [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline) 二次开发并独立维护的新项目，由 [**gorgeous211**](https://github.com/gorgeous211) 维护。原项目采用 MIT 协议，原版权归 Reborn14 所有；本项目是在其基础上的修改版本，详见 [LICENSE](./LICENSE)。
 
 本插件为 ChatGPT、DeepSeek 与 Google Gemini 的对话页面添加时间轴导航功能。本二次开发版保留原项目的多平台功能，并针对 ChatGPT 2026 年改版后的虚拟化界面做了兼容与稳定性改进：
 
@@ -50,7 +50,7 @@
 ## 🙏 来源与致谢
 
 - 本项目基于 [Reborn14/chatgpt-conversation-timeline](https://github.com/Reborn14/chatgpt-conversation-timeline)，原项目作者及版权所有者：**Reborn14**（MIT License）。
-- 本二次开发项目的修改与维护：**gorgeous**（2026）。
+- 本二次开发项目的修改与维护：[**gorgeous211**](https://github.com/gorgeous211)（2026）。
 - 原项目的灵感来源于 **Google AI Studio** 中优雅直观的对话时间线。
 
 ## 📄 开源协议
