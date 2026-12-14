@@ -4,6 +4,8 @@
 
 # 🕰 ChatGPT Conversation Timeline Extension (Derived Edition)
 
+> Current version: **1.0.0** (independent version line for the derived edition, see [CHANGELOG.md](./CHANGELOG.md))
+
 > 🇨🇳 查看中文版：[README.zh-CN.md](./README.zh-CN.md)
 
 > **About this project**
