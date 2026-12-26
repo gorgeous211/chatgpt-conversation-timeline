@@ -1,4 +1,4 @@
-# 🕰️ ChatGPT 对话时间轴插件（二次开发版）
+# 🕰️ ChatGPT 对话时间轴插件
 
 > 当前版本：**1.1.0**（二次开发版独立版本线，见 [CHANGELOG.md](./CHANGELOG.md)）
 

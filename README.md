@@ -1,4 +1,4 @@
-# 🕰 ChatGPT Conversation Timeline Extension (Derived Edition)
+# 🕰 ChatGPT Conversation Timeline Extension
 
 > Current version: **1.1.0** (independent version line for the derived edition, see [CHANGELOG.md](./CHANGELOG.md))
 
