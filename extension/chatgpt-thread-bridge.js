@@ -122,11 +122,62 @@
               isTranscript(rows, currentConversationId, witnesses, false)) {
             virtualRows = rows;
           }
+          const list = value(props, 'list');
+          const listRows = value(list, 'rows');
+          if (!virtualRows && typeof value(list, 'getRowKey') === 'function' &&
+              isTranscript(listRows, currentConversationId, witnesses, false)) {
+            virtualRows = listRows;
+          }
         }
         if (virtualRows) return virtualRows;
       }
     }
     return null;
+  }
+
+  function extractEntryText(entry) {
+    const editPrompt = value(entry, 'initialEditMessage');
+    const raw = typeof editPrompt === 'string' ? editPrompt : value(entry, 'message');
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw)) {
+      const parts = [];
+      for (let i = 0; i < raw.length && parts.length < 32; i++) {
+        const part = value(raw, i);
+        if (typeof part === 'string') parts.push(part);
+        else {
+          const text = value(part, 'text');
+          if (typeof text === 'string') parts.push(text);
+        }
+      }
+      return parts.join(' ');
+    }
+    const contentParts = value(value(entry, 'content'), 'parts');
+    if (Array.isArray(contentParts)) {
+      const parts = [];
+      for (let i = 0; i < contentParts.length && parts.length < 32; i++) {
+        const part = value(contentParts, i);
+        if (typeof part === 'string') parts.push(part);
+      }
+      return parts.join(' ');
+    }
+    return '';
+  }
+
+  function hasEntryAttachment(entry) {
+    const attachments = value(entry, 'attachments');
+    if (Array.isArray(attachments) && attachments.length > 0) return true;
+    const files = value(entry, 'files');
+    if (Array.isArray(files) && files.length > 0) return true;
+    const images = value(entry, 'images');
+    if (Array.isArray(images) && images.length > 0) return true;
+    const contentParts = value(value(entry, 'content'), 'parts');
+    if (Array.isArray(contentParts)) {
+      for (let i = 0; i < contentParts.length && i < 16; i++) {
+        const part = value(contentParts, i);
+        if (part && typeof part === 'object') return true;
+      }
+    }
+    return false;
   }
 
   function projectUserMessages(rows) {
@@ -140,21 +191,21 @@
       for (let n = 0; n < entries.length; n++) {
         const entry = value(entries, n);
         if (value(entry, 'type') !== 'user-message' || value(entry, 'isToolOutput')) continue;
-        const editPrompt = value(entry, 'initialEditMessage');
-        const rawText = typeof editPrompt === 'string' ? editPrompt : value(entry, 'message');
-        const text = typeof rawText === 'string' ? rawText : '';
+        const text = extractEntryText(entry);
         const ids = idList([value(entry, 'serverMessageId'), value(entry, 'messageId')]);
         if (!ids.length && !validId(turnKey)) continue;
         const limit = Math.min(MAX_TEXT, Math.max(160, budget));
         const excerpt = text.slice(0, limit);
         budget -= excerpt.length;
-        messages.push({
+        const item = {
           role: 'user',
           turnKey: validId(turnKey) ? turnKey : '',
           ids,
           text: excerpt,
           truncated: excerpt.length < text.length
-        });
+        };
+        if (!excerpt.trim() && hasEntryAttachment(entry)) item.hasAttachment = true;
+        messages.push(item);
       }
     }
     return messages;
@@ -173,7 +224,10 @@
     if (!scroller?.clientHeight) return null;
     const frame = frameOf(scroller);
     const anchors = new Map();
-    for (const node of rows.slice(-8)) {
+    const sampledRows = rows.length <= 12
+      ? rows
+      : [...new Set([...rows.slice(0, 4), ...rows.slice(-8)])];
+    for (const node of sampledRows) {
       if (node.closest(SCROLL_ROOT) !== scroller) continue;
       const rect = node.closest('[data-virtualized-turn]').getBoundingClientRect();
       if (rect.height > 4) {
@@ -193,19 +247,24 @@
       value(head, 'memoizedProps') !== hostProps ? alternate : head;
     for (let depth = 0; fiber && depth < 28; depth++, fiber = value(fiber, 'return')) {
       const props = value(fiber, 'memoizedProps');
-      if (!Array.isArray(value(props, 'rows')) || typeof value(props, 'getRowKey') !== 'function') continue;
+      // ChatGPT 2026-12 moved rows/getRowKey into props.list on the inner virtualizer fiber.
+      const directList = Array.isArray(value(props, 'rows')) && typeof value(props, 'getRowKey') === 'function';
+      const nestedList = value(props, 'list');
+      const hasList = directList || (Array.isArray(value(nestedList, 'rows')) && typeof value(nestedList, 'getRowKey') === 'function');
+      if (!hasList) continue;
       for (let hook = value(fiber, 'memoizedState'), n = 0; hook && n < 110; n++, hook = value(hook, 'next')) {
         const layout = value(value(hook, 'memoizedState'), 'current');
         const keys = value(layout, 'turnKeys'), offsets = value(layout, 'topOffsetsPx'), heights = value(layout, 'heightsPx');
         const total = value(layout, 'totalHeightPx');
         if (!Number.isFinite(total) || !Array.isArray(keys) || !Array.isArray(offsets) || !Array.isArray(heights) ||
             keys.length !== offsets.length || keys.length !== heights.length || keys.length > MAX_ROWS) continue;
-        let offset, origin, matches = 0, aligned = true;
+        let offset, matchedHeight, origin, matches = 0, aligned = true;
         for (let i = 0; i < keys.length; i++) {
           const key = value(keys, i), top = value(offsets, i), height = value(heights, i), anchor = anchors.get(key);
           if (requested.has(key)) {
             if (offset !== undefined && Math.abs(offset - top) > 2) { aligned = false; break; }
             offset = top;
+            if (Number.isFinite(height) && height > 0) matchedHeight = height;
           }
           if (!anchor || !Number.isFinite(top) || !Number.isFinite(height) || Math.abs(anchor.height - height) > 6) continue;
           const shift = anchor.top - top;
@@ -215,7 +274,9 @@
         }
         if (aligned && matches >= Math.min(2, anchors.size) && Number.isFinite(offset) && offset >= 0 && offset <= total &&
             Math.abs(total + origin - frame[1]) <= Math.max(800, frame[2])) {
-          return { accepted: true, offset: offset + origin, frame, layout: 'virtual-turns' };
+          const payload = { accepted: true, offset: offset + origin, frame, layout: 'virtual-turns' };
+          if (Number.isFinite(matchedHeight)) payload.height = matchedHeight;
+          return payload;
         }
       }
     }
@@ -246,7 +307,7 @@
     const start = performance.now();
     const preferred = ['memoizedState', 'memoizedProps', 'ref', 'current', 'return', 'child', 'sibling', 'next',
       'virtualizer', 'virtualizerRef', 'listRef', 'scrollRef', 'value'];
-    for (let i = 0; i < queue.length && i < 4500 && performance.now() - start < 55; i++) {
+    for (let i = 0; i < queue.length && i < 4500 && performance.now() - start < 12; i++) {
       const [object, depth] = queue[i];
       if (!object || typeof object !== 'object' || object instanceof Node || seen.has(object)) continue;
       seen.add(object);
@@ -254,7 +315,7 @@
       const correct = Array.isArray(measurements) && scroller instanceof Element && !scroller.closest(selector) &&
         (scroller.contains(main) || messages.filter(message => scroller.contains(message)).length >= Math.min(2, messages.length || 2));
       if (correct) {
-        for (let n = 0; n < Math.min(measurements.length, 100000) && performance.now() - start < 95; n++) {
+        for (let n = 0; n < Math.min(measurements.length, 100000) && performance.now() - start < 24; n++) {
           const entry = value(measurements, n), key = prop(entry, 'key'), offset = prop(entry, 'start');
           if (!['string', 'number'].includes(typeof key) || !keys.includes(String(key)) || !Number.isFinite(offset)) continue;
           return { accepted: true, offset, frame: frameOf(scroller) };

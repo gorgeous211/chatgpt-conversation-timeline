@@ -1,10 +1,6 @@
-<p align="center">
-  <img src="public/preview.png" alt="Plugin Preview">
-</p>
-
 # 🕰️ ChatGPT 对话时间轴插件（二次开发版）
 
-> 当前版本：**1.0.0**（二次开发版独立版本线，见 [CHANGELOG.md](./CHANGELOG.md)）
+> 当前版本：**1.1.0**（二次开发版独立版本线，见 [CHANGELOG.md](./CHANGELOG.md)）
 
 > 🇺🇸 English version available in [here](./README.md)
 

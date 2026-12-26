@@ -179,9 +179,7 @@ class TimelineManager {
 
         this.mutationObserver = null;
         this.resizeObserver = null;
-        this.intersectionObserver = null;
         this.themeObserver = null; // observe theme class changes to refresh geometry
-        this.visibleUserTurns = new Set();
         this.onTimelineBarClick = null;
         this.onScroll = null;
         this.onTimelineBarOver = null;
@@ -191,33 +189,20 @@ class TimelineManager {
         this.onWindowResize = null;
         this.onTimelineWheel = null;
         this.scrollRafId = null;
-        this.smoothScrollRafId = null;
-        this.smoothScrollSession = 0;
-        this.scrollCorrectionRafId = null;
-        this.scrollCorrectionSession = 0;
-        this.initialJumpRafId = null;
-        this.initialJumpReady = false;
-        this.initialJumpStableFrames = 0;
-        this.initialJumpMetrics = null;
-        this.initialJumpStartedAt = 0;
-        this.initialJumpReadyDeadline = 0;
-        this.pendingInitialJump = null;
-        this.scrollAnchoringRestoreValue = null;
-        this.scrollAnchoringLockCount = 0;
         this.lastActiveChangeTime = 0;
         this.minActiveChangeInterval = 120; // ms
         this.pendingActiveId = null;
         this.activeChangeTimer = null;
         this.tooltipHideDelay = 100;
         this.tooltipHideTimer = null;
-        this.measureEl = null; // legacy DOM measurer (kept as fallback)
+        this.measureEl = null; // DOM measurer for tooltip truncation
         this.truncateCache = new Map();
-        this.measureCanvas = null;
-        this.measureCtx = null;
         this.showRafId = null;
         // Long-canvas scrollable track (Linked mode)
         this.ui.track = null;
         this.ui.trackContent = null;
+        this.ui.customScrollbar = null;
+        this.ui.customScrollbarThumb = null;
         this.scale = 1;
         this.contentHeight = 0;
         this.yPositions = [];
@@ -237,7 +222,56 @@ class TimelineManager {
         this.onSliderDown = null;
         this.onSliderMove = null;
         this.onSliderUp = null;
+        this.onSliderCancel = null;
+        this.onSliderRailDown = null;
+        // Custom stable right-edge scrollbar & real-height cache
+        this._scrollbarHiddenEl = null;
+        this.scrollContainerResizeObserver = null;
+        this.turnHeightObserver = null;
+        this.observedTurnElements = new Set();
+        this.measuredTurnHeights = new Map();
+        this.markerByTurnElKey = new Map();
+        this.cachedContentWidth = 0;
+        this.topPadPx = 0;
+        this.bottomPadPx = 140;
+        this.hasMeasuredTopPad = false;
+        this.hasMeasuredBottomPad = false;
+        this.stablePrefixOffsets = [];
+        this.stableTurnHeights = [];
+        this.stableHeightTarget = 0;
+        this.stableHeightDisplay = 0;
+        this.stableHeightRafId = null;
+        this.customScrollbarDragging = false;
+        this.customScrollbarDragStartY = 0;
+        this.customScrollbarDragStartThumbY = 0;
+        this.customScrollbarDragP = 0;
+        this.customScrollbarPendingP = null;
+        this.customScrollbarDragRafId = null;
+        this.customScrollbarCurrentP = 0;
+        this.customScrollbarCurrentThumbY = 0;
+        this.customScrollbarCurrentThumbH = 32;
+        this.customScrollbarTrackH = 0;
+        this.customScrollbarLastRect = { left: -1, top: -1, height: -1 };
+        this.customScrollbarVisible = false;
+        this.customScrollbarHovering = false;
+        this.customScrollbarIdleTimer = null;
+        this.customScrollbarIdleDelay = 1200;
+        this.customScrollbarJumpOverrideP = null;
+        this.onCustomScrollbarThumbDown = null;
+        this.onCustomScrollbarRailDown = null;
+        this.onCustomScrollbarMove = null;
+        this.onCustomScrollbarUp = null;
+        this.onCustomScrollbarCancel = null;
+        this.onCustomScrollbarEnter = null;
+        this.onCustomScrollbarLeave = null;
+        this.onCustomScrollbarWheel = null;
+        this.onWindowBlur = null;
+        this.onPageHide = null;
+        this.onVisibilityChange = null;
         this.markersVersion = 0;
+        this.cachedHeaderOffset = null;
+        this.cachedHeaderOffsetAt = 0;
+        this.suppressHoverPointerOrigin = null;
         // Debug perf
         this.debugPerf = false;
         try { this.debugPerf = (localStorage.getItem('chatgptTimelineDebugPerf') === '1'); } catch {}
@@ -260,7 +294,11 @@ class TimelineManager {
         this.virtualJumpTargetId = null;
         this.virtualJumpActive = false;
         this.virtualAnchorLockCount = 0;
+        this._anchorLockedEl = null;
         this.virtualAnchorRestore = null;
+        this.virtualAnchorHadInline = false;
+        this.scrollBehaviorRestore = null;
+        this.scrollBehaviorHadInline = false;
         this.activeTargetHoldId = null;
         this.activeTargetHoldUntil = 0;
         this.pendingJumpRecalc = false;
@@ -303,6 +341,7 @@ class TimelineManager {
         if (!elementsFound) return;
         
         this.injectTimelineUI();
+        this.syncCustomScrollbarBinding();
         this.setupEventListeners();
         this.setupObservers();
         // Force an immediate first build so dots appear without waiting for mutations
@@ -327,7 +366,6 @@ class TimelineManager {
             }
         } catch {}
         // Initial rendering will be triggered by observers; avoid duplicate delayed re-render
-        this.startInitialJumpReadinessWatch();
     }
 
     async findCriticalElements() {
@@ -387,6 +425,8 @@ class TimelineManager {
             tip.className = 'timeline-tooltip';
             tip.setAttribute('role', 'tooltip');
             tip.id = 'chatgpt-timeline-tooltip';
+            tip.setAttribute('aria-hidden', 'true');
+            try { tip.style.boxSizing = 'border-box'; } catch {}
             document.body.appendChild(tip);
             this.ui.tooltip = tip;
             // Hidden measurement node for legacy DOM truncation (fallback)
@@ -400,6 +440,7 @@ class TimelineManager {
                 m.style.pointerEvents = 'none';
                 const cs = getComputedStyle(tip);
                 Object.assign(m.style, {
+                    boxSizing: cs.boxSizing || 'border-box',
                     backgroundColor: cs.backgroundColor,
                     color: cs.color,
                     fontFamily: cs.fontFamily,
@@ -419,11 +460,6 @@ class TimelineManager {
                 try { m.style.webkitLineClamp = 'unset'; } catch {}
                 document.body.appendChild(m);
                 this.measureEl = m;
-            }
-            // Create canvas for text layout based truncation (primary)
-            if (!this.measureCanvas) {
-                this.measureCanvas = document.createElement('canvas');
-                this.measureCtx = this.measureCanvas.getContext('2d');
             }
         }
     }
@@ -475,7 +511,8 @@ class TimelineManager {
                 ids,
                 turnKey,
                 text: this.normalizeText(message.text || ''),
-                truncated: !!message.truncated
+                truncated: !!message.truncated,
+                hasAttachment: !!message.hasAttachment
             });
         }
         return items;
@@ -509,10 +546,23 @@ class TimelineManager {
         this.threadSnapshotLoaded = true;
         this.fullThreadSignature = signature;
         this.fullThread = items;
+        if (!this.virtualJumpActive && this.measuredTurnHeights.size > 0) {
+            const validKeys = new Set(items.map(item => item.key));
+            for (const key of this.measuredTurnHeights.keys()) {
+                if (!validKeys.has(key)) this.measuredTurnHeights.delete(key);
+            }
+        }
         for (const item of items) {
             if (item.text) this.summaryCache.set(item.key, item.text);
         }
         return true;
+    }
+
+    getEmptyPromptFallback(element = null, hasAttachment = false) {
+        const isZh = /^zh/i.test(String(document.documentElement?.lang || navigator?.language || ''));
+        const hasMedia = hasAttachment || Boolean(element?.querySelector?.('img, video, audio, [data-testid*="attachment"], [data-testid*="file"]'));
+        if (hasMedia) return isZh ? '（图片/附件）' : '(Image/Attachment)';
+        return '';
     }
 
     buildDomMarkerSpecs(turnElements) {
@@ -535,10 +585,11 @@ class TimelineManager {
             n = Math.max(0, Math.min(1, Number.isFinite(n) ? n : 0));
             const id = getChatGPTTurnId(el);
             const turnKey = el.closest?.('[data-turn-key]')?.getAttribute('data-turn-key') || el.getAttribute?.('data-turn-key') || '';
+            const rawSummary = this.resolveSummary(el, id || `timeline-turn:${index}`);
             return {
                 id,
                 element: el,
-                summary: this.resolveSummary(el, id || `timeline-turn:${index}`),
+                summary: rawSummary || this.getEmptyPromptFallback(el, false),
                 n,
                 baseN: n,
                 messageIds: [],
@@ -582,6 +633,7 @@ class TimelineManager {
             let summary = element ? this.resolveSummary(element, item.key) : '';
             if (!summary) summary = this.normalizeText(item.text || '') || this.summaryCache.get(item.key) || '';
             if (summary) this.summaryCache.set(item.key, summary);
+            else summary = this.getEmptyPromptFallback(element, !!item.hasAttachment);
             specs.push({
                 id: item.key,
                 element,
@@ -597,10 +649,11 @@ class TimelineManager {
         for (const info of domInfos) {
             if (matched.has(info)) continue;
             const id = info.id || `timeline-turn:${specs.length}`;
+            const rawSummary = this.resolveSummary(info.el, id);
             specs.push({
                 id,
                 element: info.el,
-                summary: this.resolveSummary(info.el, id),
+                summary: rawSummary || this.getEmptyPromptFallback(info.el, false),
                 n: 0,
                 baseN: 0,
                 messageIds: info.messageIds.slice(),
@@ -625,14 +678,22 @@ class TimelineManager {
 
         // The MAIN-world bridge can provide every prompt in the active branch,
         // even when ChatGPT only keeps a small virtual window in the DOM.
+        if (!this._checkingContainers) {
+            this._checkingContainers = true;
+            try {
+                const prevContainer = this.conversationContainer;
+                this.ensureContainersUpToDate();
+                if (this.conversationContainer !== prevContainer) return;
+            } catch {} finally {
+                this._checkingContainers = false;
+            }
+        }
         if (!this.virtualJumpActive) {
             this.refreshThreadSnapshot(!this.threadSnapshotLoaded);
         }
         const userTurnElements = getChatGPTUserTurnElements(this.conversationContainer);
         const turnElements = Array.from(userTurnElements);
         const hasFullThread = this.fullThread.length > 0;
-        // Reset visible window to avoid cleaning with stale indices after rebuild
-        this.visibleRange = { start: 0, end: -1 };
         // If the conversation is transiently empty (branch switching), don't wipe UI immediately
         if (turnElements.length === 0 && !hasFullThread) {
             if (!this.zeroTurnsTimer) {
@@ -649,15 +710,17 @@ class TimelineManager {
         if (!hasFullThread) {
             try { this.extractFiberTexts(); } catch {}
         }
-        // Clear old dots from track/content (now that we know content exists)
-        (this.ui.trackContent || this.ui.timelineBar).querySelectorAll('.timeline-dot').forEach(n => n.remove());
 
         const specs = hasFullThread
             ? this.buildFullThreadMarkerSpecs(turnElements)
             : this.buildDomMarkerSpecs(turnElements);
-        // Build markers with normalized position along conversation
+        // Preserve existing marker dot elements by ID to avoid destroying hover,
+        // keyboard focus, active ring transitions, and long-press gestures on
+        // every streaming mutation or virtual-scroll update.
+        const previousMarkerMap = this.markerMap;
+        const nextMarkerMap = new Map();
         const usedIds = new Set();
-        this.markerMap.clear();
+        const keptDots = new Set();
         this.markers = specs.map((spec, index) => {
             let n = spec.n;
             n = Math.max(0, Math.min(1, n));
@@ -669,27 +732,65 @@ class TimelineManager {
                 id = `${id}#${suffix}`;
             }
             usedIds.add(id);
+            const prev = previousMarkerMap.get(id);
+            const reusableDot = prev?.dotElement?.isConnected ? prev.dotElement : null;
+            if (reusableDot) {
+                keptDots.add(reusableDot);
+                const nextLabel = spec.summary || '';
+                if (reusableDot.getAttribute('aria-label') !== nextLabel) {
+                    reusableDot.setAttribute('aria-label', nextLabel);
+                }
+            }
+            const reuseAnchor = prev?.element === spec.element && prev?.anchorElement?.isConnected && prev?.anchorHasText;
             const m = {
                 id,
+                index,
                 element: spec.element || null,
+                anchorElement: reuseAnchor ? prev.anchorElement : null,
+                anchorHasText: reuseAnchor ? true : false,
                 summary: spec.summary || '',
                 n,
                 baseN: n,
                 messageIds: spec.messageIds || [],
                 navigationKeys: spec.navigationKeys || [],
                 virtual: !spec.element,
-                dotElement: null,
+                dotElement: reusableDot,
                 starred: false,
             };
             try { m.starred = this.starred.has(m.id); } catch {}
-            this.markerMap.set(m.id, m);
+            nextMarkerMap.set(m.id, m);
             return m;
         });
+        this.markerMap = nextMarkerMap;
+        const turnElKeyMap = new Map();
+        for (const m of this.markers) {
+            if (m.id) turnElKeyMap.set(m.id, m);
+            for (const mid of m.messageIds || []) {
+                if (mid && !turnElKeyMap.has(mid)) turnElKeyMap.set(mid, m);
+                if (mid && !turnElKeyMap.has(`message:${mid}`)) turnElKeyMap.set(`message:${mid}`, m);
+            }
+            for (const nk of m.navigationKeys || []) {
+                if (nk && !turnElKeyMap.has(nk)) turnElKeyMap.set(nk, m);
+                if (nk && !turnElKeyMap.has(`turn:${nk}:user`)) turnElKeyMap.set(`turn:${nk}:user`, m);
+            }
+        }
+        this.markerByTurnElKey = turnElKeyMap;
+        // Remove only dots that no longer belong to any marker.
+        const trackHost = this.ui.trackContent || this.ui.timelineBar;
+        trackHost.querySelectorAll('.timeline-dot').forEach(dot => {
+            if (!keptDots.has(dot)) {
+                try { dot.remove(); } catch {}
+            }
+        });
+        // Reset visible window so virtual renderer reconciles cleanly against kept dots
+        this.visibleRange = { start: 0, end: -1 };
         // Bump version after markers are rebuilt to invalidate concurrent passes
         this.markersVersion++;
         // Scroll-sync runs every animation frame. Keep the live DOM subset small
         // instead of rescanning every transcript node on every scroll frame.
         this.mountedMarkers = this.markers.filter(marker => marker.element?.isConnected);
+        this.observeMountedTurnHeights();
+        this.rebuildStableHeightModel();
 
         // Compute geometry and virtualize render
         this.updateTimelineGeometry();
@@ -698,8 +799,16 @@ class TimelineManager {
         }
         this.syncTimelineTrackToMain();
         this.updateVirtualRangeAndRender();
-        // Ensure active class is applied after dots are created
+        this.updateCustomScrollbar();
+        // Ensure active class is applied after dots are reconciled
         this.updateActiveDotUI();
+        // Refresh visible tooltip in case summary hydrated after bridge loaded
+        try {
+            if (this.ui.tooltip?.classList.contains('visible')) {
+                const currentDot = this.ui.timelineBar.querySelector('.timeline-dot:hover, .timeline-dot:focus');
+                if (currentDot) this.refreshTooltipForDot(currentDot);
+            }
+        } catch {}
         this.scheduleScrollSync();
         this.perfEnd('recalc');
     }
@@ -710,9 +819,10 @@ class TimelineManager {
                 this.pendingJumpRecalc = true;
                 return;
             }
-            try { this.ensureContainersUpToDate(); } catch {}
+            if (!this.conversationContainer?.isConnected) {
+                try { this.ensureContainersUpToDate(); } catch {}
+            }
             this.debouncedRecalculateAndRender();
-            this.updateIntersectionObserverTargets();
         });
         this.mutationObserver.observe(this.conversationContainer, CHATGPT_MUTATION_OPTIONS);
         // Resize: update long-canvas geometry and virtualization
@@ -725,37 +835,28 @@ class TimelineManager {
             this.resizeObserver.observe(this.ui.timelineBar);
         }
 
-        this.intersectionObserver = new IntersectionObserver(entries => {
-            // Maintain which user turns are currently visible
-            entries.forEach(entry => {
-                const target = entry.target;
-                if (entry.isIntersecting) {
-                    this.visibleUserTurns.add(target);
-                } else {
-                    this.visibleUserTurns.delete(target);
-                }
-            });
+        // Observe theme toggles (class/data-theme/data-color-mode) to refresh geometry
+        this.attachThemeObserver();
+    }
 
-            // Defer active state decision to scroll-based computation
-            this.scheduleScrollSync();
-        }, { 
-            root: this.scrollContainer,
-            threshold: 0.1,
-            rootMargin: "-40% 0px -59% 0px"
-        });
-
-        this.updateIntersectionObserverTargets();
-
-        // Observe theme toggles (e.g., html.dark) to refresh geometry immediately
+    attachThemeObserver() {
         try {
             if (!this.themeObserver) {
                 this.themeObserver = new MutationObserver(() => {
+                    this.truncateCache.clear();
+                    this.cachedHeaderOffset = null;
                     this.updateTimelineGeometry();
                     this.syncTimelineTrackToMain();
                     this.updateVirtualRangeAndRender();
+                    this.updateCustomScrollbar();
                 });
             }
-            this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+            this.themeObserver.disconnect();
+            const attrs = ['class', 'data-theme', 'data-color-mode', 'data-color-scheme'];
+            this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: attrs });
+            if (document.body) {
+                this.themeObserver.observe(document.body, { attributes: true, attributeFilter: attrs });
+            }
         } catch {}
     }
 
@@ -772,47 +873,43 @@ class TimelineManager {
     }
 
     rebindConversationContainer(newConv) {
+        const nextScroller = getChatGPTThreadScroller(newConv) || this.getScrollableAncestor(newConv);
+        const scrollerChanged = nextScroller !== this.scrollContainer;
         // Detach old listeners
         if (this.scrollContainer && this.onScroll) {
             try { this.scrollContainer.removeEventListener('scroll', this.onScroll); } catch {}
         }
         try { this.mutationObserver?.disconnect(); } catch {}
-        try { this.intersectionObserver?.disconnect(); } catch {}
-        try { this.themeObserver?.disconnect(); } catch {}
+        if (scrollerChanged) {
+            this.endCustomScrollbarDrag();
+            this.cancelVirtualJump();
+            this.unlockVirtualAnchoring(true);
+            this.releaseNativeScrollbarHide();
+            try { this.scrollContainerResizeObserver?.disconnect(); } catch {}
+            try { this.turnHeightObserver?.disconnect(); } catch {}
+            this.observedTurnElements.clear();
+            this.cachedContentWidth = 0;
+        }
 
         this.conversationContainer = newConv;
+        this.cachedHeaderOffset = null;
 
-        this.scrollContainer = getChatGPTThreadScroller(newConv) || this.getScrollableAncestor(newConv);
+        this.scrollContainer = nextScroller;
+        if (scrollerChanged) {
+            this.syncCustomScrollbarBinding();
+        }
         // Reattach scroll listener
         this.onScroll = () => {
-            this.scheduleScrollSync();
+            this.scheduleScrollSync(true);
         };
         this.scrollContainer.addEventListener('scroll', this.onScroll, { passive: true });
 
-        // Recreate IntersectionObserver with new root
-        this.intersectionObserver = new IntersectionObserver(entries => {
-            entries.forEach(entry => {
-                const target = entry.target;
-                if (entry.isIntersecting) { this.visibleUserTurns.add(target); }
-                else { this.visibleUserTurns.delete(target); }
-            });
-            this.scheduleScrollSync();
-        }, { root: this.scrollContainer, threshold: 0.1, rootMargin: "-40% 0px -59% 0px" });
-        this.updateIntersectionObserverTargets();
-
         // Re-observe mutations on the new conversation container
         this.mutationObserver.observe(this.conversationContainer, CHATGPT_MUTATION_OPTIONS);
+        this.attachThemeObserver();
 
         // Force a recalc right away to rebuild markers
         this.recalculateAndRenderMarkers();
-    }
-
-    updateIntersectionObserverTargets() {
-        if (!this.intersectionObserver || !this.conversationContainer) return;
-        this.intersectionObserver.disconnect();
-        this.visibleUserTurns.clear();
-        const userTurns = getChatGPTUserTurnElements(this.conversationContainer);
-        userTurns.forEach(el => this.intersectionObserver.observe(el));
     }
 
     setupEventListeners() {
@@ -823,6 +920,7 @@ class TimelineManager {
                 // Hide the preview and ignore scroll-induced hover events until the
                 // pointer actually moves, so the tooltip cannot flicker/re-animate.
                 this.suppressHoverTooltipUntilPointerMove = true;
+                this.suppressHoverPointerOrigin = { x: e.clientX || 0, y: e.clientY || 0 };
                 if (this.ui.tooltip) this.hideTooltip(true);
                 const now = Date.now();
                 if (now < (this.suppressClickUntil || 0)) {
@@ -831,17 +929,21 @@ class TimelineManager {
                 }
                 const targetId = dot.dataset.targetTurnId;
                 this.cancelVirtualJump();
-                if (this.fullThread.length > 0 && this.markerMap.has(targetId)) {
-                    const marker = this.markerMap.get(targetId);
-                    if (targetId === this.activeTurnId && marker?.element?.isConnected) return;
-                    this.startVirtualMarkerJump(targetId);
+                const marker = this.markerMap.get(targetId);
+                if (marker?.element?.isConnected) {
+                    if (targetId === this.activeTurnId && this.isElementNearFocus(marker.element)) return;
+                    this.jumpToMountedMarker(targetId, marker.element);
                     return;
                 }
                 const targetElement = this.findUserTurnElement(targetId);
                 if (targetElement) {
-                    // Only scroll; let scroll-based computation set active to avoid double-flash
-                    this.queueOrRunTimelineJump(targetId);
-                } else if (this.markerMap.has(targetId)) {
+                    if (marker) {
+                        marker.element = targetElement;
+                        marker.virtual = false;
+                    }
+                    if (targetId === this.activeTurnId && this.isElementNearFocus(targetElement)) return;
+                    this.jumpToMountedMarker(targetId, targetElement);
+                } else if (marker) {
                     this.startVirtualMarkerJump(targetId);
                 }
             }
@@ -853,6 +955,7 @@ class TimelineManager {
             if (!dot) return;
             if (typeof ev.button === 'number' && ev.button !== 0) return; // left button only
             this.suppressHoverTooltipUntilPointerMove = true;
+            this.suppressHoverPointerOrigin = { x: ev.clientX, y: ev.clientY };
             if (this.ui.tooltip) this.hideTooltip(true);
             this.cancelLongPress();
             this.pressTargetDot = dot;
@@ -872,7 +975,19 @@ class TimelineManager {
             }, this.longPressDuration);
         };
         this.onPointerMove = (ev) => {
-            this.suppressHoverTooltipUntilPointerMove = false;
+            if (this.suppressHoverTooltipUntilPointerMove) {
+                const origin = this.suppressHoverPointerOrigin;
+                if (!origin) {
+                    this.suppressHoverTooltipUntilPointerMove = false;
+                } else {
+                    const mdx = ev.clientX - origin.x;
+                    const mdy = ev.clientY - origin.y;
+                    if ((mdx * mdx + mdy * mdy) > 9) {
+                        this.suppressHoverTooltipUntilPointerMove = false;
+                        this.suppressHoverPointerOrigin = null;
+                    }
+                }
+            }
             if (!this.pressTargetDot || !this.pressStartPos) return;
             const dx = ev.clientX - this.pressStartPos.x;
             const dy = ev.clientY - this.pressStartPos.y;
@@ -895,7 +1010,7 @@ class TimelineManager {
         } catch {}
         // Listen to container scroll to keep marker active state in sync
         this.onScroll = () => {
-            this.scheduleScrollSync();
+            this.scheduleScrollSync(true);
         };
         this.scrollContainer.addEventListener('scroll', this.onScroll, { passive: true });
 
@@ -941,6 +1056,8 @@ class TimelineManager {
 
         // Reposition tooltip on resize
         this.onWindowResize = () => {
+            this.cachedHeaderOffset = null;
+            this.truncateCache.clear();
             if (this.ui.tooltip?.classList.contains('visible')) {
                 const activeDot = this.ui.timelineBar.querySelector('.timeline-dot:hover, .timeline-dot:focus');
                 if (activeDot) {
@@ -955,7 +1072,7 @@ class TimelineManager {
                     const p = this.computePlacementInfo(activeDot);
                     const layout = this.truncateToThreeLines(fullText, p.width, true);
                     tip.textContent = layout.text;
-                    this.placeTooltipAt(activeDot, p.placement, p.width, layout.height);
+                    this.placeTooltipAt(activeDot, p.placement, layout.width || p.width, layout.height);
                     if (this.showRafId !== null) {
                         try { cancelAnimationFrame(this.showRafId); } catch {}
                         this.showRafId = null;
@@ -970,14 +1087,19 @@ class TimelineManager {
             this.updateTimelineGeometry();
             this.syncTimelineTrackToMain();
             this.updateVirtualRangeAndRender();
+            this.rebuildStableHeightModel();
+            this.updateCustomScrollbar();
         };
         window.addEventListener('resize', this.onWindowResize);
         // VisualViewport resize can fire on zoom on some platforms; schedule correction
         if (window.visualViewport) {
             this.onVisualViewportResize = () => {
+                this.cachedHeaderOffset = null;
                 this.updateTimelineGeometry();
                 this.syncTimelineTrackToMain();
                 this.updateVirtualRangeAndRender();
+                this.rebuildStableHeightModel();
+                this.updateCustomScrollbar();
             };
             try { window.visualViewport.addEventListener('resize', this.onVisualViewportResize); } catch {}
         }
@@ -996,19 +1118,40 @@ class TimelineManager {
 
         // Slider drag handlers
         this.onSliderDown = (ev) => {
-            if (!this.ui.sliderHandle) return;
+            if (!this.ui.sliderHandle || !this.ui.slider) return;
+            try { ev.preventDefault(); } catch {}
             try { this.ui.sliderHandle.setPointerCapture(ev.pointerId); } catch {}
             this.sliderDragging = true;
             this.showSlider();
             this.sliderStartClientY = ev.clientY;
-            const rect = this.ui.sliderHandle.getBoundingClientRect();
-            this.sliderStartTop = rect.top;
+            const railRect = this.ui.slider.getBoundingClientRect();
+            const handleRect = this.ui.sliderHandle.getBoundingClientRect();
+            this.sliderStartOffset = handleRect.top - railRect.top;
             this.onSliderMove = (e) => this.handleSliderDrag(e);
             this.onSliderUp = (e) => this.endSliderDrag(e);
+            this.onSliderCancel = (e) => this.endSliderDrag(e);
             window.addEventListener('pointermove', this.onSliderMove);
             window.addEventListener('pointerup', this.onSliderUp, { once: true });
+            window.addEventListener('pointercancel', this.onSliderCancel, { once: true });
         };
-        try { this.ui.sliderHandle?.addEventListener('pointerdown', this.onSliderDown); } catch {}
+        this.onSliderRailDown = (ev) => {
+            if (ev.target === this.ui.sliderHandle || !this.ui.slider || !this.ui.track || !this.ui.timelineBar) return;
+            try { ev.preventDefault(); } catch {}
+            const railRect = this.ui.slider.getBoundingClientRect();
+            const handleH = this.ui.sliderHandle?.getBoundingClientRect().height || 22;
+            const maxTop = Math.max(1, railRect.height - handleH);
+            const targetTop = Math.max(0, Math.min(maxTop, ev.clientY - railRect.top - handleH / 2));
+            const r = targetTop / maxTop;
+            const barH = this.ui.timelineBar.getBoundingClientRect().height || 0;
+            const range = Math.max(1, this.contentHeight - barH);
+            this.ui.track.scrollTop = Math.round(r * range);
+            this.updateVirtualRangeAndRender();
+            this.showSlider();
+        };
+        try {
+            this.ui.sliderHandle?.addEventListener('pointerdown', this.onSliderDown);
+            this.ui.slider?.addEventListener('pointerdown', this.onSliderRailDown);
+        } catch {}
 
         // Cross-tab star sync via localStorage 'storage' event
         this.onStorage = (e) => {
@@ -1071,6 +1214,12 @@ class TimelineManager {
                 this.suppressHoverTooltipUntilPointerMove = false;
                 if (!readingKeys.includes(event.key)) return;
             }
+            if (event.type === 'pointerdown' && (
+                event.target?.closest?.('.chatgpt-timeline-bar') ||
+                event.target?.closest?.('.chatgpt-tl-scrollbar')
+            )) {
+                return;
+            }
             this.activeTargetHoldId = null;
             this.activeTargetHoldUntil = 0;
             if (!this.virtualJumpActive) return;
@@ -1079,47 +1228,25 @@ class TimelineManager {
         for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
             try { window.addEventListener(type, this.onUserInterrupt, { capture: true, passive: true }); } catch {}
         }
+        this.onWindowBlur = () => {
+            if (this.customScrollbarDragging) this.endCustomScrollbarDrag();
+        };
+        this.onPageHide = () => {
+            this.endCustomScrollbarDrag();
+            this.cancelVirtualJump();
+            this.unlockVirtualAnchoring(true);
+        };
+        this.onVisibilityChange = () => {
+            if (document.hidden) {
+                this.endCustomScrollbarDrag();
+                this.unlockVirtualAnchoring(true);
+            }
+        };
+        try { window.addEventListener('blur', this.onWindowBlur); } catch {}
+        try { window.addEventListener('pagehide', this.onPageHide); } catch {}
+        try { document.addEventListener('visibilitychange', this.onVisibilityChange); } catch {}
     }
     
-    cancelSmoothScroll() {
-        this.smoothScrollSession++;
-        if (this.smoothScrollRafId !== null) {
-            try { cancelAnimationFrame(this.smoothScrollRafId); } catch {}
-            this.smoothScrollRafId = null;
-        }
-        this.isScrolling = false;
-        this.unlockScrollAnchoring();
-    }
-
-    cancelScrollCorrection() {
-        this.scrollCorrectionSession = (Number(this.scrollCorrectionSession) || 0) + 1;
-        if (this.scrollCorrectionRafId !== null) {
-            try { cancelAnimationFrame(this.scrollCorrectionRafId); } catch {}
-            this.scrollCorrectionRafId = null;
-        }
-        this.unlockScrollAnchoring();
-    }
-
-    cancelInitialJumpReadinessWatch() {
-        if (this.initialJumpRafId !== null) {
-            try { cancelAnimationFrame(this.initialJumpRafId); } catch {}
-            this.initialJumpRafId = null;
-        }
-    }
-
-    lockScrollAnchoring() {
-        if (!this.scrollContainer) return;
-        this.scrollAnchoringLockCount = Math.max(0, Number(this.scrollAnchoringLockCount) || 0) + 1;
-        if (this.scrollAnchoringLockCount > 1) return;
-        try {
-            this.scrollAnchoringRestoreValue = this.scrollContainer.style.overflowAnchor || '';
-            this.scrollContainer.style.overflowAnchor = InitialJumpUtils.resolveScrollAnchoring({
-                active: true,
-                fallback: this.scrollAnchoringRestoreValue
-            });
-        } catch {}
-    }
-
     isElementScrollable(el) {
         if (!el) return false;
         try {
@@ -1168,37 +1295,6 @@ class TimelineManager {
         return best?.element || documentScroll;
     }
 
-    unlockScrollAnchoring() {
-        if (!this.scrollContainer) {
-            this.scrollAnchoringLockCount = 0;
-            this.scrollAnchoringRestoreValue = null;
-            return;
-        }
-        this.scrollAnchoringLockCount = Math.max(0, Number(this.scrollAnchoringLockCount) || 0);
-        if (this.scrollAnchoringLockCount === 0) return;
-        this.scrollAnchoringLockCount--;
-        if (this.scrollAnchoringLockCount > 0) return;
-        try {
-            this.scrollContainer.style.overflowAnchor = InitialJumpUtils.resolveScrollAnchoring({
-                active: false,
-                fallback: this.scrollAnchoringRestoreValue
-            });
-            if (!this.scrollAnchoringRestoreValue) {
-                try { this.scrollContainer.style.removeProperty('overflow-anchor'); } catch {}
-            }
-        } catch {}
-        this.scrollAnchoringRestoreValue = null;
-    }
-
-    resolvePendingJumpTarget(pending = this.pendingInitialJump) {
-        const targetId = String(pending?.targetId || '').trim();
-        if (!targetId || !this.conversationContainer) return null;
-        const turnElement = this.findUserTurnElement(targetId);
-        const targetElement = this.resolveTurnScrollAnchor(turnElement);
-        if (!targetElement) return null;
-        return { targetId, turnElement, targetElement };
-    }
-
     resolveTurnScrollAnchor(turnElement) {
         if (!turnElement) return null;
         const textSelectors = [
@@ -1213,7 +1309,7 @@ class TimelineManager {
             try {
                 const candidates = Array.from(turnElement.querySelectorAll(selector));
                 for (const candidate of candidates) {
-                    const text = String(candidate.innerText || candidate.textContent || '').replace(/\s+/g, ' ').trim();
+                    const text = String(candidate.textContent || '').replace(/\s+/g, ' ').trim();
                     if (!text) continue;
                     textAnchor = candidate;
                     break;
@@ -1263,6 +1359,38 @@ class TimelineManager {
         return 0;
     }
 
+    detectStickyHeaderHeight() {
+        if (!this.scrollContainer) return 0;
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        if (this.cachedHeaderOffset !== null && now - this.cachedHeaderOffsetAt < 1500) {
+            return this.cachedHeaderOffset;
+        }
+        let detected = 0;
+        try {
+            const containerRect = this.scrollContainer.getBoundingClientRect();
+            const candidates = document.querySelectorAll('#page-header, [data-testid="page-header"], main header, header');
+            for (const el of candidates) {
+                if (!el || el.closest('[hidden], [inert], [aria-hidden="true"], nav, aside, [role="dialog"]')) continue;
+                const style = getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                const pos = style.position;
+                if (pos !== 'sticky' && pos !== 'fixed') continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.height < 24 || rect.height > 120) continue;
+                // Only count headers overlapping the top edge of the scroll container
+                const overlapsHorizontal = rect.right > containerRect.left && rect.left < containerRect.right;
+                const overlapsTop = rect.top <= containerRect.top + 8 && rect.bottom > containerRect.top + 4;
+                if (overlapsHorizontal && overlapsTop) {
+                    const clearance = Math.round(rect.bottom - containerRect.top);
+                    if (clearance > detected) detected = clearance;
+                }
+            }
+        } catch {}
+        this.cachedHeaderOffset = detected;
+        this.cachedHeaderOffsetAt = now;
+        return detected;
+    }
+
     getScrollFocusOffset() {
         if (!this.scrollContainer) return 2;
         try {
@@ -1271,14 +1399,38 @@ class TimelineManager {
                 style.getPropertyValue?.('scroll-padding-top'),
                 style.getPropertyValue?.('--sticky-padding-top')
             );
+            const headerOffset = containerScrollPaddingTop > 0 ? 0 : this.detectStickyHeaderHeight();
             return InitialJumpUtils.resolveScrollFocusOffset({
                 containerScrollPaddingTop,
-                fallbackOffset: 2,
+                fallbackOffset: Math.max(2, headerOffset),
                 gapOffset: 12
             });
         } catch {
             return 14;
         }
+    }
+
+    isElementNearFocus(element) {
+        if (!this.scrollContainer || !element?.isConnected) return false;
+        try {
+            const anchor = this.resolveTurnScrollAnchor(element) || element;
+            const rootRect = this.scrollContainer.getBoundingClientRect();
+            const targetRect = anchor.getBoundingClientRect();
+            const focusOffset = this.getScrollFocusOffset();
+            const delta = targetRect.top - (rootRect.top + focusOffset);
+            return delta >= -16 && delta <= Math.min(rootRect.height * 0.35, 220);
+        } catch {
+            return false;
+        }
+    }
+
+    jumpToMountedMarker(targetId, element) {
+        if (!this.scrollContainer || !element?.isConnected) return;
+        // Route mounted jumps through the same cancellable rAF settling pin as
+        // virtual jumps: even when the target row is already mounted, ChatGPT's
+        // virtualizer unmounts/hydrates neighboring rows over the next ~200-450ms
+        // and would otherwise shove the target off-screen by 200-500px.
+        this.startVirtualMarkerJump(targetId);
     }
 
     getActiveReferenceY(scrollTop = this.scrollContainer?.scrollTop || 0) {
@@ -1297,14 +1449,36 @@ class TimelineManager {
         try { return Number(targetElement?.offsetTop) || 0; } catch { return 0; }
     }
 
-    getMountedMarkerPairs() {
+    getMarkerAnchorElement(marker) {
+        if (!marker?.element?.isConnected) return null;
+        if (marker.anchorElement?.isConnected && marker.anchorHasText) return marker.anchorElement;
+        const anchor = this.resolveTurnScrollAnchor(marker.element) || marker.element;
+        marker.anchorElement = anchor;
+        try {
+            marker.anchorHasText = Boolean((anchor.textContent || '').trim());
+        } catch {
+            marker.anchorHasText = false;
+        }
+        return anchor;
+    }
+
+    getMountedMarkerPairs(containerRect = null, focusOffset = null) {
+        if (!this.scrollContainer) return [];
+        const rootRect = containerRect || this.scrollContainer.getBoundingClientRect();
+        const effectiveFocus = Number.isFinite(focusOffset) ? focusOffset : this.getScrollFocusOffset();
+        const scrollTop = this.scrollContainer.scrollTop;
         const pairs = [];
         for (const marker of this.mountedMarkers) {
             if (!marker.element?.isConnected) continue;
-            const position = this.getElementScrollAnchorTop(marker.element);
+            const anchor = this.getMarkerAnchorElement(marker);
+            if (!anchor) continue;
+            const targetRect = anchor.getBoundingClientRect();
+            const rawTop = targetRect.top - rootRect.top + scrollTop;
+            const position = rawTop - effectiveFocus;
             if (!Number.isFinite(position)) continue;
             pairs.push({
                 marker,
+                markerIndex: Number.isInteger(marker.index) ? marker.index : this.markers.indexOf(marker),
                 position,
                 ratio: marker.baseN ?? marker.n ?? 0
             });
@@ -1312,141 +1486,12 @@ class TimelineManager {
         return pairs;
     }
 
-    refreshMarkerScrollPositions() {
-        if (!this.markers.length) {
-            this.markerScrollPositions = [];
-            return this.markerScrollPositions;
-        }
-        const positions = this.markers.map(marker =>
-            marker.element?.isConnected ? this.getElementScrollAnchorTop(marker.element) : NaN);
-        this.markerScrollPositions = positions;
-        const finite = positions.filter(Number.isFinite);
-        const first = finite[0] || 0;
-        const last = finite[finite.length - 1] || first;
-        this.firstUserTurnOffset = first;
-        this.contentSpanPx = Math.max(1, last - first);
-        return positions;
-    }
-
-    captureInitialJumpMetrics() {
-        if (!this.scrollContainer) return null;
-        const pendingTarget = this.resolvePendingJumpTarget();
-        let anchorTop = pendingTarget?.targetElement ? this.getTargetScrollTop(pendingTarget.targetElement) : NaN;
-        if (!Number.isFinite(anchorTop)) {
-            const probeTarget = this.markers.find(marker => marker.element?.isConnected)?.element
-                || getChatGPTUserTurnElements(this.conversationContainer || document)[0];
-            anchorTop = this.getTargetScrollTop(probeTarget);
-        }
-        return {
-            scrollTop: Number(this.scrollContainer.scrollTop) || 0,
-            scrollHeight: Number(this.scrollContainer.scrollHeight) || 0,
-            anchorTop: Number.isFinite(anchorTop) ? anchorTop : 0
-        };
-    }
-
-    markInitialJumpReady(reason = 'stable') {
-        if (this.initialJumpReady) return;
-        this.initialJumpReady = true;
-        this.initialJumpStableFrames = 0;
-        this.initialJumpMetrics = null;
-        this.initialJumpStartedAt = 0;
-        this.initialJumpReadyDeadline = 0;
-        this.cancelInitialJumpReadinessWatch();
-        if (!this.pendingInitialJump) return;
-        const pending = this.resolvePendingJumpTarget();
-        this.pendingInitialJump = null;
-        if (pending?.targetElement) {
-            this.activeTurnId = pending.targetId;
-            this.pendingActiveId = null;
-            this.updateActiveDotUI();
-            this.suppressHoverTooltipUntilPointerMove = true;
-            if (this.ui.tooltip) this.hideTooltip(true);
-            if (this.scrollToTargetElementDirect(pending.targetElement)) {
-                const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                this.activeTargetHoldId = pending.targetId;
-                this.activeTargetHoldUntil = now + 900;
-            }
-            this.scheduleScrollSync();
-        }
-    }
-
-    startInitialJumpReadinessWatch() {
-        if (this.initialJumpReady || !this.scrollContainer) return;
-        if (!this.initialJumpReadyDeadline) {
-            const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-            this.initialJumpStartedAt = now;
-            this.initialJumpReadyDeadline = now + 1600;
-        }
-        if (this.initialJumpRafId !== null) return;
-
-        const tick = () => {
-            this.initialJumpRafId = null;
-            if (this.initialJumpReady || !this.scrollContainer) return;
-            const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-            const currentMetrics = this.captureInitialJumpMetrics();
-            const previousMetrics = this.initialJumpMetrics;
-            this.initialJumpMetrics = currentMetrics;
-            const readiness = InitialJumpUtils.evaluateInitialJumpReadiness({
-                stableFrames: this.initialJumpStableFrames,
-                previousScrollTop: previousMetrics?.scrollTop,
-                currentScrollTop: currentMetrics?.scrollTop,
-                previousScrollHeight: previousMetrics?.scrollHeight,
-                currentScrollHeight: currentMetrics?.scrollHeight,
-                previousAnchorTop: previousMetrics?.anchorTop,
-                currentAnchorTop: currentMetrics?.anchorTop,
-                elapsedMs: now - (this.initialJumpStartedAt || now),
-                minReadyMs: 250
-            });
-            this.initialJumpStableFrames = readiness.stableFrames;
-            if (readiness.ready) {
-                this.markInitialJumpReady('stable-frames');
-                return;
-            }
-            if (now >= this.initialJumpReadyDeadline) {
-                this.markInitialJumpReady('deadline');
-                return;
-            }
-            this.initialJumpRafId = requestAnimationFrame(tick);
-        };
-
-        this.initialJumpRafId = requestAnimationFrame(tick);
-    }
-
-    queueOrRunTimelineJump(targetId) {
-        const resolved = this.resolvePendingJumpTarget({ targetId });
-        if (!resolved?.targetElement) return;
-        if (!InitialJumpUtils.shouldRunTimelineJump({
-            targetId: resolved.targetId,
-            activeTurnId: this.activeTurnId,
-            initialJumpReady: this.initialJumpReady
-        })) {
-            this.pendingInitialJump = null;
-            return;
-        }
-        this.activeTurnId = resolved.targetId;
-        this.pendingActiveId = null;
-        this.updateActiveDotUI();
-        if (!this.initialJumpReady) {
-            this.pendingInitialJump = { targetId };
-            this.startInitialJumpReadinessWatch();
-            return;
-        }
-        this.pendingInitialJump = null;
-        this.suppressHoverTooltipUntilPointerMove = true;
-        if (this.ui.tooltip) this.hideTooltip(true);
-        if (this.scrollToTargetElementDirect(resolved.targetElement)) {
-            const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-            this.activeTargetHoldId = resolved.targetId;
-            this.activeTargetHoldUntil = now + 900;
-        }
-        this.scheduleScrollSync();
-    }
-
     cancelVirtualJump() {
         const wasActive = this.virtualJumpActive;
         this.virtualJumpSession++;
         this.virtualJumpActive = false;
         this.virtualJumpTargetId = null;
+        this.customScrollbarJumpOverrideP = null;
         // User input owns the next scroll. Do not keep suppressing active-marker
         // updates for the rest of the jump's original timeout.
         if (wasActive) this.suppressActiveUntil = 0;
@@ -1455,19 +1500,16 @@ class TimelineManager {
     flushPendingJumpRecalc() {
         if (!this.pendingJumpRecalc) return;
         this.pendingJumpRecalc = false;
-        try { this.updateIntersectionObserverTargets(); } catch {}
         try { this.recalculateAndRenderMarkers(); } catch {}
     }
 
     startVirtualMarkerJump(targetId) {
         const id = String(targetId || '').trim();
         if (!id || !this.markerMap.has(id) || !this.scrollContainer) return;
-        this.cancelSmoothScroll();
-        this.cancelScrollCorrection();
+        const wasInterrupted = this.virtualJumpActive;
         this.cancelVirtualJump();
         this.activeTargetHoldId = null;
         this.activeTargetHoldUntil = 0;
-        this.pendingJumpRecalc = false;
         const session = this.virtualJumpSession;
         this.virtualJumpActive = true;
         this.virtualJumpTargetId = id;
@@ -1477,14 +1519,15 @@ class TimelineManager {
             try { clearTimeout(this.activeChangeTimer); } catch {}
             this.activeChangeTimer = null;
         }
-        this.pendingInitialJump = null;
         this.updateActiveDotUI();
+        this.revealCustomScrollbar();
         const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         this.suppressActiveUntil = now + 30000;
-        this.runVirtualMarkerJump({ session, targetId: id }).then(element => {
+        this.runVirtualMarkerJump({ session, targetId: id, wasInterrupted }).then(element => {
             if (this.virtualJumpSession !== session) return;
             this.virtualJumpActive = false;
             this.virtualJumpTargetId = null;
+            this.customScrollbarJumpOverrideP = null;
             this.flushPendingJumpRecalc();
             this.suppressHoverTooltipUntilPointerMove = true;
             if (this.ui.tooltip) this.hideTooltip(true);
@@ -1495,138 +1538,625 @@ class TimelineManager {
             } else {
                 this.activeTargetHoldId = null;
                 this.activeTargetHoldUntil = 0;
-                this.activeTurnId = null;
             }
             this.suppressActiveUntil = 0;
             this.updateActiveDotUI();
+            this.updateCustomScrollbar();
             this.scheduleScrollSync();
         }).catch(() => {
             if (this.virtualJumpSession !== session) return;
             this.virtualJumpActive = false;
             this.virtualJumpTargetId = null;
+            this.customScrollbarJumpOverrideP = null;
             this.flushPendingJumpRecalc();
             this.suppressHoverTooltipUntilPointerMove = true;
             if (this.ui.tooltip) this.hideTooltip(true);
             this.activeTargetHoldId = null;
             this.activeTargetHoldUntil = 0;
-            this.activeTurnId = null;
             this.suppressActiveUntil = 0;
+            this.updateCustomScrollbar();
             this.scheduleScrollSync();
         });
     }
 
-    async runVirtualMarkerJump({ session, targetId }) {
+    prefersReducedMotion() {
+        try { return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches); } catch { return false; }
+    }
+
+    easeInOutCubic(t) {
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    easeOutCubic(t) {
+        return 1 - Math.pow(1 - t, 3);
+    }
+
+    pickVisibleReferenceTurn(root) {
+        if (!root?.isConnected) return null;
+        try {
+            const rootRect = root.getBoundingClientRect();
+            const turns = root.querySelectorAll('[data-virtualized-turn]');
+            const pivotY = rootRect.top + rootRect.height * 0.6;
+            let fallback = null;
+            for (const turn of turns) {
+                const rect = turn.getBoundingClientRect();
+                if (rect.height <= 4) continue;
+                if (rect.bottom <= rootRect.top + 10 || rect.top >= rootRect.bottom - 10) continue;
+                if (rect.top <= pivotY) return turn;
+                if (!fallback) fallback = turn;
+            }
+            return fallback;
+        } catch {
+            return null;
+        }
+    }
+
+    async runContinuousScrollGlide(opts) {
+        const {
+            valid,
+            resolveLiveGoal,
+            initialGoal,
+            pTarget,
+            hasScrollbarOverride = true
+        } = opts;
+        let pStart = opts.pStart;
+        const root = this.scrollContainer;
+        if (!root) return false;
+        const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        let duration = Math.max(120, Number(opts.duration) || 320);
+        let useEaseOut = Boolean(opts.useEaseOut);
+        let startTop = root.scrollTop;
+        let goalTop = initialGoal;
+        let lastWritten = startTop;
+        let targetWasMounted = Boolean(opts.targetInitiallyMounted);
+        let startTime = nowMs();
+        let prevProgress = 0;
+        let refTurn = this.pickVisibleReferenceTurn(root);
+        let refPrevTop = refTurn?.isConnected ? refTurn.getBoundingClientRect().top : null;
+        let mountedAtLeastOnce = targetWasMounted;
+
+        while (valid()) {
+            const liveMax = Math.max(0, root.scrollHeight - root.clientHeight);
+            const curScroll = root.scrollTop;
+            // 1) Compensate async layout shifts above refTurn under overflow-anchor: none
+            if (refTurn?.isConnected && refPrevTop !== null) {
+                const shift = (refTurn.getBoundingClientRect().top - refPrevTop) + (curScroll - lastWritten);
+                if (Number.isFinite(shift) && Math.abs(shift) > 1.5 && Math.abs(shift) < 4000) {
+                    const shifted = Math.max(0, Math.min(liveMax, curScroll + shift));
+                    startTop += shift;
+                    goalTop += shift;
+                    lastWritten = shifted;
+                    root.scrollTop = shifted;
+                }
+            }
+            // 2) Live target convergence (smooth re-base on first mount if >24px off)
+            if (typeof resolveLiveGoal === 'function') {
+                const live = resolveLiveGoal(liveMax);
+                if (live && Number.isFinite(live.top)) {
+                    if (live.mounted) {
+                        mountedAtLeastOnce = true;
+                        if (!targetWasMounted && Math.abs(live.top - goalTop) > 24) {
+                            startTop = root.scrollTop;
+                            if (hasScrollbarOverride && Number.isFinite(this.customScrollbarJumpOverrideP)) {
+                                // Keep the custom scrollbar thumb advancing from its current
+                                // position instead of snapping back to the original pStart.
+                                pStart = this.customScrollbarJumpOverrideP;
+                            }
+                            startTime = nowMs();
+                            duration = Math.max(160, Math.round(duration * Math.max(0.35, 1 - prevProgress)));
+                            useEaseOut = true;
+                        }
+                        goalTop = live.top;
+                        targetWasMounted = true;
+                    } else if (live.alwaysUpdate) {
+                        goalTop = live.top;
+                    }
+                }
+            }
+            // 3) Advance easing + drive custom scrollbar thumb on the same frame
+            const p = Math.min(1, Math.max(0, (nowMs() - startTime) / duration));
+            const eased = useEaseOut ? this.easeOutCubic(p) : this.easeInOutCubic(p);
+            const clampedGoal = Math.max(0, Math.min(liveMax, goalTop));
+            const nextTop = Math.max(0, Math.min(liveMax, startTop + (clampedGoal - startTop) * eased));
+            if (Math.abs(nextTop - root.scrollTop) > 0.5) {
+                root.scrollTop = nextTop;
+                lastWritten = nextTop;
+            }
+            if (hasScrollbarOverride && Number.isFinite(pStart) && Number.isFinite(pTarget)) {
+                this.customScrollbarJumpOverrideP = pStart + (pTarget - pStart) * eased;
+                this.updateCustomScrollbar();
+            }
+            refTurn = this.pickVisibleReferenceTurn(root);
+            refPrevTop = refTurn?.isConnected ? refTurn.getBoundingClientRect().top : null;
+            prevProgress = p;
+            if (p >= 1) break;
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        return mountedAtLeastOnce;
+    }
+
+    async pinTargetUntilSettled(session, targetId, options = {}) {
+        const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const valid = () => this.virtualJumpSession === session && this.virtualJumpTargetId === targetId;
+        const root = this.scrollContainer;
+        if (!root) return null;
+        const marker = this.markerMap.get(targetId);
+        const markerIdx = marker ? (Number.isInteger(marker.index) ? marker.index : this.markers.indexOf(marker)) : -1;
+        const isFirst = markerIdx === 0;
+        const isLast = this.markers.length > 0 && markerIdx === this.markers.length - 1;
+        const maxMs = Math.max(400, Number(options.maxMs) || 950);
+        const stableHoldMs = Math.max(120, Number(options.stableHoldMs) || 240);
+        const started = nowMs();
+        const focusOffset = this.getScrollFocusOffset();
+        let cachedLiveEl = null;
+        let cachedAnchor = null;
+        let cachedAnchorHasText = false;
+        let lastH = Math.round(root.scrollHeight);
+        let lastTop = null;
+        let stableSince = 0;
+        let lastMounted = marker?.element?.isConnected ? marker.element : null;
+
+        const getLiveElement = () => {
+            const m = this.markerMap.get(targetId);
+            if (m?.element?.isConnected) return m.element;
+            const found = this.findTurnElementForMarker(m);
+            if (found && m) {
+                m.element = found;
+                m.virtual = false;
+                m.anchorElement = null;
+                m.anchorHasText = false;
+            }
+            return found;
+        };
+
+        const getAnchor = (liveEl) => {
+            if (!liveEl?.isConnected) return null;
+            if (liveEl === cachedLiveEl && cachedAnchor?.isConnected && cachedAnchorHasText) {
+                return cachedAnchor;
+            }
+            const anchor = this.resolveTurnScrollAnchor(liveEl) || liveEl;
+            cachedLiveEl = liveEl;
+            cachedAnchor = anchor;
+            try {
+                cachedAnchorHasText = Boolean((anchor.textContent || '').trim());
+            } catch {
+                cachedAnchorHasText = false;
+            }
+            const m = this.markerMap.get(targetId);
+            if (m && m.element === liveEl) {
+                m.anchorElement = anchor;
+                m.anchorHasText = cachedAnchorHasText;
+            }
+            return anchor;
+        };
+
+        while (valid() && (nowMs() - started) < maxMs) {
+            const liveEl = getLiveElement();
+            if (liveEl) lastMounted = liveEl;
+            const h = Math.round(root.scrollHeight);
+            const prevScroll = root.scrollTop;
+            const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+            let wrote = false;
+            let topInRoot = null;
+
+            if (isLast) {
+                const targetScroll = maxScroll;
+                if (liveEl?.isConnected) {
+                    const anchor = getAnchor(liveEl);
+                    if (anchor) {
+                        const rootRect = root.getBoundingClientRect();
+                        const targetRect = anchor.getBoundingClientRect();
+                        topInRoot = targetRect.top - rootRect.top;
+                    }
+                }
+                if (Math.abs(targetScroll - prevScroll) > 2) {
+                    root.scrollTop = targetScroll;
+                    wrote = true;
+                    if (topInRoot !== null) {
+                        topInRoot = topInRoot - (targetScroll - prevScroll);
+                    }
+                }
+            } else if (liveEl?.isConnected) {
+                const anchor = getAnchor(liveEl);
+                if (anchor) {
+                    const rootRect = root.getBoundingClientRect();
+                    const targetRect = anchor.getBoundingClientRect();
+                    topInRoot = targetRect.top - rootRect.top;
+                    const delta = topInRoot - focusOffset;
+                    const targetScroll = isFirst && (prevScroll + delta) <= 12
+                        ? 0
+                        : Math.max(0, Math.min(maxScroll, prevScroll + delta));
+                    if (Math.abs(targetScroll - prevScroll) > 2) {
+                        root.scrollTop = targetScroll;
+                        wrote = true;
+                        topInRoot = topInRoot - (targetScroll - prevScroll);
+                    }
+                }
+            }
+
+            const now = nowMs();
+            if (wrote || !liveEl?.isConnected) {
+                stableSince = 0;
+            } else if (h !== lastH || lastTop === null || (topInRoot !== null && Math.abs(topInRoot - lastTop) > 2)) {
+                stableSince = now;
+            } else if (!stableSince) {
+                stableSince = now;
+            } else if (now - stableSince >= stableHoldMs) {
+                return lastMounted;
+            }
+
+            lastH = h;
+            lastTop = topInRoot;
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        // Final safety alignment before releasing overflow-anchor
+        if (valid() && lastMounted?.isConnected) {
+            const anchor = getAnchor(lastMounted);
+            if (anchor) {
+                const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+                const prevScroll = root.scrollTop;
+                if (isLast) {
+                    if (Math.abs(maxScroll - prevScroll) > 2) root.scrollTop = maxScroll;
+                } else {
+                    const topInRoot = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top;
+                    const delta = topInRoot - focusOffset;
+                    const targetScroll = isFirst && (prevScroll + delta) <= 12
+                        ? 0
+                        : Math.max(0, Math.min(maxScroll, prevScroll + delta));
+                    if (Math.abs(targetScroll - prevScroll) > 2) root.scrollTop = targetScroll;
+                }
+            }
+        }
+        return lastMounted;
+    }
+
+    async runVirtualMarkerJump({ session, targetId, wasInterrupted = false }) {
         const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         const valid = () => this.virtualJumpSession === session && this.virtualJumpTargetId === targetId;
         const mountedMarker = () => {
             const marker = this.markerMap.get(targetId);
-            return marker?.element?.isConnected ? marker.element : null;
+            if (marker?.element?.isConnected) return marker.element;
+            const found = this.findTurnElementForMarker(marker);
+            if (found && marker) {
+                marker.element = found;
+                marker.virtual = false;
+                marker.anchorElement = null;
+                marker.anchorHasText = false;
+            }
+            return found;
         };
-        let element = mountedMarker();
-        if (element) {
-            this.scrollToTargetElementDirect(element);
-            return element;
-        }
         const marker = this.markerMap.get(targetId);
         if (!marker || !this.scrollContainer) return null;
+        const root = this.scrollContainer;
+        const markerIdx = Number.isInteger(marker.index) ? marker.index : this.markers.indexOf(marker);
+        const isFirst = markerIdx === 0;
+        const isLast = this.markers.length > 0 && markerIdx === this.markers.length - 1;
+        const vh = Math.max(300, root.clientHeight || 0);
+        const tier1Threshold = vh * 4.5;
+        const reduced = this.prefersReducedMotion();
 
-        // 1) Ask the MAIN-world bridge for the virtualizer's exact offset.
-        const keys = this.getMarkerNavigationKeys(marker);
-        if (keys.length) {
-            const frame = this.getScrollFrame();
-            const result = this.requestVirtualOffset(keys);
-            if (!valid()) return null;
-            if (result?.accepted && Number.isFinite(result.offset) && frame && this.framesEqual(frame, result.frame)) {
-                const root = this.scrollContainer;
-                const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-                const top = Math.max(0, Math.min(maxScroll, result.offset - this.getScrollFocusOffset()));
-                this.suppressActiveUntil = nowMs() + 12000;
-                // Stability first: one direct scroll write, no animation and no
-                // follow-up position correction fighting the virtualizer.
-                if (Math.abs(top - root.scrollTop) > 1) root.scrollTop = top;
-                const mounted = await this.waitForMountedMarker(session, targetId, 2000);
-                if (!valid()) return null;
-                // If the exact virtualizer offset was accepted, do not fall into
-                // the multi-step fallback: extra scroll writes are what makes the
-                // target bubble visibly shake.
-                return mounted || null;
-            }
-        }
+        this.lockVirtualAnchoring(root);
+        try {
+            const focusOffset = this.getScrollFocusOffset();
+            const pStart = this.customScrollbarCurrentP;
+            const pTarget = this.computeMarkerJumpProgress(targetId, focusOffset);
+            const resolveLiveGoal = (liveMax) => {
+                const liveEl = mountedMarker();
+                if (liveEl?.isConnected) {
+                    const anchor = this.resolveTurnScrollAnchor(liveEl) || liveEl;
+                    const raw = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - focusOffset;
+                    const top = isLast
+                        ? liveMax
+                        : (isFirst && raw <= 12 ? 0 : Math.max(0, Math.min(liveMax, raw)));
+                    return { mounted: true, top, alwaysUpdate: isLast };
+                }
+                if (isLast) return { mounted: false, top: liveMax, alwaysUpdate: true };
+                if (isFirst) return { mounted: false, top: 0, alwaysUpdate: true };
+                return null;
+            };
 
-        // 2) Bounded fallback: scroll toward the target one viewport at a time.
-        // The DOM window and target mount are re-checked on every step.
-        const started = nowMs();
-        let lastFingerprint = '';
-        let lastProgressAt = started;
-        let lastButtonAt = 0;
-        let previousDirection = 0;
-        let stepScale = 1;
-        for (let step = 0; step < 80 && valid() && nowMs() - started < 20000; step++) {
-            try { this.recalculateAndRenderMarkers(); } catch {}
-            if (!valid()) return null;
-            element = mountedMarker();
+            let element = mountedMarker();
+            const maxScrollInit = Math.max(0, root.scrollHeight - root.clientHeight);
+
+            // Already-mounted target: always Tier 1 pure continuous scrollTop glide
             if (element) {
-                this.scrollToTargetElementDirect(element);
-                return element;
-            }
-            const current = this.markerMap.get(targetId);
-            if (!current) return null;
-            let targetIndex = -1;
-            const mounted = [];
-            for (let i = 0; i < this.markers.length; i++) {
-                const candidate = this.markers[i];
-                if (candidate.id === targetId) targetIndex = i;
-                if (candidate.element?.isConnected) mounted.push({ index: i, marker: candidate });
-            }
-            if (targetIndex < 0 || !mounted.length) return null;
-            const firstIndex = mounted[0].index;
-            const lastIndex = mounted[mounted.length - 1].index;
-            let direction = targetIndex < firstIndex ? -1 : targetIndex > lastIndex ? 1 : 0;
-            if (!direction) {
-                let nearest = mounted[0];
-                for (const entry of mounted) {
-                    if (Math.abs(entry.index - targetIndex) < Math.abs(nearest.index - targetIndex)) nearest = entry;
+                const anchor = this.resolveTurnScrollAnchor(element) || element;
+                const rawTop = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - focusOffset;
+                const targetTop = isLast
+                    ? maxScrollInit
+                    : (isFirst && rawTop <= 12 ? 0 : Math.max(0, Math.min(maxScrollInit, rawTop)));
+                const dist = Math.abs(targetTop - root.scrollTop);
+                if (reduced || dist <= 4) {
+                    if (dist > 1) root.scrollTop = targetTop;
+                    this.customScrollbarJumpOverrideP = pTarget;
+                    this.updateCustomScrollbar();
+                    return await this.pinTargetUntilSettled(session, targetId, { maxMs: 950, stableHoldMs: 240 });
                 }
-                direction = targetIndex < nearest.index ? -1 : 1;
+                const duration = Math.max(280, Math.min(480, Math.round(210 + Math.sqrt(dist) * 5.4)));
+                await this.runContinuousScrollGlide({
+                    valid,
+                    resolveLiveGoal,
+                    initialGoal: targetTop,
+                    pStart,
+                    pTarget,
+                    duration,
+                    useEaseOut: wasInterrupted,
+                    targetInitiallyMounted: true
+                });
+                if (!valid()) return null;
+                return await this.pinTargetUntilSettled(session, targetId, { maxMs: 950, stableHoldMs: 240 });
             }
-            if (previousDirection && direction !== previousDirection) {
-                stepScale = Math.max(0.15, stepScale * 0.5);
-            }
-            previousDirection = direction;
-            const root = this.scrollContainer;
-            const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-            const position = root.scrollTop;
-            const stepSize = Math.max(100, root.clientHeight * 0.82 * stepScale);
-            let destination = Math.max(0, Math.min(maxScroll, position + direction * stepSize));
-            const atBoundary = Math.abs(destination - position) < 3;
-            if (atBoundary) {
-                const button = this.findNativeLoadButton(direction);
-                if (button && nowMs() - lastButtonAt > 1500) {
-                    lastButtonAt = nowMs();
-                    try { button.click(); } catch {}
+
+            // Unmounted target: query MAIN-world bridge for exact virtualizer offset
+            const keys = this.getMarkerNavigationKeys(marker);
+            if (keys.length) {
+                const frame = this.getScrollFrame();
+                const result = this.requestVirtualOffset(keys);
+                if (!valid()) return null;
+                if (result?.accepted && Number.isFinite(result.offset) && frame && this.framesEqual(frame, result.frame)) {
+                    this.suppressActiveUntil = nowMs() + 12000;
+                    const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+                    const startTop = root.scrollTop;
+                    const raw = result.offset - focusOffset;
+                    const targetTop = isLast
+                        ? maxScroll
+                        : (isFirst && raw <= 12 ? 0 : Math.max(0, Math.min(maxScroll, raw)));
+                    const dist = Math.abs(targetTop - startTop);
+                    const dir = targetTop >= startTop ? 1 : -1;
+
+                    if (reduced) {
+                        if (dist > 1) root.scrollTop = targetTop;
+                        await this.waitForMountedMarker(session, targetId, 1600);
+                        if (!valid()) return null;
+                        this.customScrollbarJumpOverrideP = pTarget;
+                        this.updateCustomScrollbar();
+                        return await this.pinTargetUntilSettled(session, targetId, { maxMs: 950, stableHoldMs: 240 });
+                    }
+
+                    if (dist <= tier1Threshold) {
+                        // Tier 1: pure continuous scrollTop glide (Gemini parity)
+                        const duration = Math.max(280, Math.min(480, Math.round(210 + Math.sqrt(dist) * 5.4)));
+                        await this.runContinuousScrollGlide({
+                            valid,
+                            resolveLiveGoal,
+                            initialGoal: targetTop,
+                            pStart,
+                            pTarget,
+                            duration,
+                            useEaseOut: wasInterrupted,
+                            targetInitiallyMounted: false
+                        });
+                    } else {
+                        // Tier 2: single pre-stage near destination + immediate deceleration glide
+                        const approachDist = Math.round(Math.min(vh * 0.75, 560));
+                        const approachTop = Math.max(0, Math.min(maxScroll, targetTop - dir * approachDist));
+                        if (Math.abs(approachTop - startTop) > 1) root.scrollTop = approachTop;
+                        const duration = Math.max(300, Math.min(380, Math.round(220 + approachDist * 0.25)));
+                        await this.runContinuousScrollGlide({
+                            valid,
+                            resolveLiveGoal,
+                            initialGoal: targetTop,
+                            pStart,
+                            pTarget,
+                            duration,
+                            useEaseOut: true,
+                            targetInitiallyMounted: false
+                        });
+                    }
+                    if (!valid()) return null;
+                    if (mountedMarker()) {
+                        return await this.pinTargetUntilSettled(session, targetId, { maxMs: 950, stableHoldMs: 240 });
+                    }
+                    // If virtualizer offset was stale and target didn't mount by p >= 0.9/1,
+                    // fall through to the bounded smooth step-glide fallback below.
                 }
-                destination = direction < 0 ? 0 : maxScroll;
             }
-            const fingerprint = `${mounted.map(entry => entry.marker.id).join('|')}:${Math.round(root.scrollHeight)}:${Math.round(position)}`;
-            if (fingerprint !== lastFingerprint) {
-                lastFingerprint = fingerprint;
-                lastProgressAt = nowMs();
-            } else if (nowMs() - lastProgressAt > 4000) {
-                break;
+
+            // Bounded smooth step-glide fallback
+            const started = nowMs();
+            let lastFingerprint = '';
+            let lastProgressAt = started;
+            let lastButtonAt = 0;
+            let previousDirection = 0;
+            let stepScale = 1;
+            const finishFallback = async (mountedEl) => {
+                const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+                const anchor = this.resolveTurnScrollAnchor(mountedEl) || mountedEl;
+                const rawTop = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - focusOffset;
+                const goal = isLast
+                    ? maxScroll
+                    : (isFirst && rawTop <= 12 ? 0 : Math.max(0, Math.min(maxScroll, rawTop)));
+                if (reduced || Math.abs(goal - root.scrollTop) <= 4) {
+                    if (Math.abs(goal - root.scrollTop) > 1) root.scrollTop = goal;
+                } else {
+                    const dist = Math.abs(goal - root.scrollTop);
+                    await this.runContinuousScrollGlide({
+                        valid,
+                        resolveLiveGoal,
+                        initialGoal: goal,
+                        pStart: this.customScrollbarCurrentP,
+                        pTarget,
+                        duration: Math.max(200, Math.min(340, Math.round(160 + Math.sqrt(dist) * 4.5))),
+                        useEaseOut: true,
+                        targetInitiallyMounted: true
+                    });
+                }
+                if (!valid()) return null;
+                return await this.pinTargetUntilSettled(session, targetId, { maxMs: 950, stableHoldMs: 240 });
+            };
+            for (let step = 0; step < 60 && valid() && nowMs() - started < 15000; step++) {
+                try { this.recalculateAndRenderMarkers(); } catch {}
+                if (!valid()) return null;
+                element = mountedMarker();
+                if (element) return await finishFallback(element);
+
+                // Re-try exact virtualizer offset after each hydrated batch
+                if (keys.length) {
+                    const frame = this.getScrollFrame();
+                    const retryOffset = this.requestVirtualOffset(keys);
+                    if (retryOffset?.accepted && Number.isFinite(retryOffset.offset) && frame && this.framesEqual(frame, retryOffset.frame)) {
+                        const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+                        const raw = retryOffset.offset - focusOffset;
+                        const goal = isLast
+                            ? maxScroll
+                            : (isFirst && raw <= 12 ? 0 : Math.max(0, Math.min(maxScroll, raw)));
+                        const dist = Math.abs(goal - root.scrollTop);
+                        if (dist > 4 && dist <= vh * 2.5) {
+                            await this.runContinuousScrollGlide({
+                                valid,
+                                resolveLiveGoal,
+                                initialGoal: goal,
+                                pStart: this.customScrollbarCurrentP,
+                                pTarget,
+                                duration: reduced ? 1 : Math.max(180, Math.min(320, Math.round(150 + Math.sqrt(dist) * 4.5))),
+                                useEaseOut: true,
+                                targetInitiallyMounted: false
+                            });
+                            if (!valid()) return null;
+                            element = mountedMarker();
+                            if (element) return await finishFallback(element);
+                        }
+                    }
+                }
+
+                const current = this.markerMap.get(targetId);
+                if (!current) return null;
+                let targetIndex = -1;
+                const mounted = [];
+                for (let i = 0; i < this.markers.length; i++) {
+                    const candidate = this.markers[i];
+                    if (candidate.id === targetId) targetIndex = i;
+                    if (candidate.element?.isConnected) mounted.push({ index: i, marker: candidate });
+                }
+                if (targetIndex < 0 || !mounted.length) return null;
+                const firstIndex = mounted[0].index;
+                const lastIndex = mounted[mounted.length - 1].index;
+                let direction = targetIndex < firstIndex ? -1 : targetIndex > lastIndex ? 1 : 0;
+                if (!direction) {
+                    let nearest = mounted[0];
+                    for (const entry of mounted) {
+                        if (Math.abs(entry.index - targetIndex) < Math.abs(nearest.index - targetIndex)) nearest = entry;
+                    }
+                    direction = targetIndex < nearest.index ? -1 : 1;
+                }
+                if (previousDirection && direction !== previousDirection) {
+                    stepScale = Math.max(0.15, stepScale * 0.5);
+                }
+                previousDirection = direction;
+                const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+                const position = root.scrollTop;
+                const stepSize = Math.max(100, root.clientHeight * 0.8 * stepScale);
+                let destination = Math.max(0, Math.min(maxScroll, position + direction * stepSize));
+                const atBoundary = Math.abs(destination - position) < 3;
+                if (atBoundary) {
+                    const button = this.findNativeLoadButton(direction);
+                    if (button && nowMs() - lastButtonAt > 1500) {
+                        lastButtonAt = nowMs();
+                        try { button.click(); } catch {}
+                    }
+                    destination = direction < 0 ? 0 : maxScroll;
+                }
+                const fingerprint = `${mounted.map(entry => entry.marker.id).join('|')}:${Math.round(root.scrollHeight)}:${Math.round(position)}`;
+                if (fingerprint !== lastFingerprint) {
+                    lastFingerprint = fingerprint;
+                    lastProgressAt = nowMs();
+                } else if (nowMs() - lastProgressAt > 4000) {
+                    break;
+                }
+                this.suppressActiveUntil = nowMs() + 6000;
+                if (Math.abs(destination - position) > 1) {
+                    if (reduced) {
+                        root.scrollTop = destination;
+                        await this.waitForMs(90);
+                    } else {
+                        await this.runContinuousScrollGlide({
+                            valid,
+                            resolveLiveGoal: () => {
+                                const el = mountedMarker();
+                                if (!el?.isConnected) return null;
+                                const anchor = this.resolveTurnScrollAnchor(el) || el;
+                                const liveMax = Math.max(0, root.scrollHeight - root.clientHeight);
+                                const raw = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - focusOffset;
+                                return { mounted: true, top: isLast ? liveMax : (isFirst && raw <= 12 ? 0 : Math.max(0, Math.min(liveMax, raw))) };
+                            },
+                            initialGoal: destination,
+                            pStart: this.customScrollbarCurrentP,
+                            pTarget,
+                            duration: 140,
+                            useEaseOut: true,
+                            targetInitiallyMounted: false
+                        });
+                    }
+                } else {
+                    await this.waitForMs(100);
+                }
+                if (!valid()) return null;
+                try { this.recalculateAndRenderMarkers(); } catch {}
+                const again = mountedMarker();
+                if (again) return await finishFallback(again);
             }
-            this.suppressActiveUntil = nowMs() + 6000;
-            if (Math.abs(destination - position) > 1) root.scrollTop = destination;
-            await this.waitForMs(100);
-            if (!valid()) return null;
-            try { this.recalculateAndRenderMarkers(); } catch {}
-            const again = mountedMarker();
-            if (again) {
-                this.scrollToTargetElementDirect(again);
-                return again;
-            }
-            await this.waitForMs(120);
+            return null;
+        } finally {
+            this.unlockVirtualAnchoring();
         }
-        return null;
+    }
+
+    startVirtualRatioGlide(targetP) {
+        if (!this.scrollContainer) return;
+        const pTarget = Math.max(0, Math.min(1, Number(targetP) || 0));
+        this.cancelVirtualJump();
+        this.activeTargetHoldId = null;
+        this.activeTargetHoldUntil = 0;
+        const session = this.virtualJumpSession;
+        this.virtualJumpActive = true;
+        this.virtualJumpTargetId = null;
+        this.revealCustomScrollbar();
+        const root = this.scrollContainer;
+        const valid = () => this.virtualJumpSession === session && this.virtualJumpActive;
+        const pStart = this.customScrollbarCurrentP;
+        const goal = this.resolveScrollTopForVirtualRatio(pTarget);
+        if (!Number.isFinite(goal)) {
+            this.virtualJumpActive = false;
+            return;
+        }
+        const reduced = this.prefersReducedMotion();
+        const duration = Math.max(280, Math.min(420, Math.round(220 + Math.abs(pTarget - pStart) * 200)));
+        this.lockVirtualAnchoring(root);
+        const run = async () => {
+            try {
+                if (reduced) {
+                    const liveMax = Math.max(0, root.scrollHeight - root.clientHeight);
+                    root.scrollTop = Math.max(0, Math.min(liveMax, goal));
+                    this.customScrollbarJumpOverrideP = pTarget;
+                    this.updateCustomScrollbar();
+                    return;
+                }
+                await this.runContinuousScrollGlide({
+                    valid,
+                    resolveLiveGoal: (liveMax) => {
+                        if (pTarget <= 0.002) return { mounted: true, top: 0 };
+                        if (pTarget >= 0.998) return { mounted: true, top: liveMax };
+                        const resolved = this.resolveScrollTopForVirtualRatio(pTarget, true);
+                        return resolved ? { mounted: resolved.mounted, top: resolved.top, alwaysUpdate: false } : null;
+                    },
+                    initialGoal: goal,
+                    pStart,
+                    pTarget,
+                    duration,
+                    useEaseOut: true,
+                    targetInitiallyMounted: false
+                });
+            } finally {
+                this.unlockVirtualAnchoring();
+                if (this.virtualJumpSession === session) {
+                    this.virtualJumpActive = false;
+                    this.customScrollbarJumpOverrideP = null;
+                    this.updateCustomScrollbar();
+                    this.scheduleScrollSync();
+                }
+            }
+        };
+        run().catch(() => {});
     }
 
     getMarkerNavigationKeys(marker) {
@@ -1704,15 +2234,16 @@ class TimelineManager {
     waitForMountedMarker(session, targetId, timeoutMs) {
         const started = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         return new Promise((resolve) => {
-            let timer = null;
+            let rafId = null;
             const finish = (value) => {
-                if (timer !== null) {
-                    try { clearTimeout(timer); } catch {}
-                    timer = null;
+                if (rafId !== null) {
+                    try { cancelAnimationFrame(rafId); } catch {}
+                    rafId = null;
                 }
                 resolve(value);
             };
             const tick = () => {
+                rafId = null;
                 if (this.virtualJumpSession !== session || this.virtualJumpTargetId !== targetId) return finish(null);
                 const marker = this.markerMap.get(targetId);
                 const element = this.findTurnElementForMarker(marker);
@@ -1720,114 +2251,737 @@ class TimelineManager {
                     if (marker && marker.element !== element) {
                         marker.element = element;
                         marker.virtual = false;
+                        marker.anchorElement = null;
+                        marker.anchorHasText = false;
                     }
                     return finish(element);
                 }
                 const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
                 if (now - started >= Math.max(0, Number(timeoutMs) || 0)) return finish(null);
-                timer = setTimeout(tick, 30);
+                rafId = requestAnimationFrame(tick);
             };
             tick();
         });
     }
 
-    async mountAndAlignVirtualTarget(session, targetId, timeoutMs) {
-        const mounted = await this.waitForMountedMarker(session, targetId, timeoutMs);
-        if (this.virtualJumpSession !== session || this.virtualJumpTargetId !== targetId) return null;
-        if (!mounted) return null;
-        const aligned = await this.alignVirtualTarget(mounted, session, targetId);
-        if (this.virtualJumpSession !== session || this.virtualJumpTargetId !== targetId) return null;
-        return aligned ? (this.markerMap.get(targetId)?.element || mounted) : null;
-    }
-
-    async alignVirtualTarget(element, session, targetId) {
-        const valid = () => this.virtualJumpSession === session && this.virtualJumpTargetId === targetId;
-        const root = this.scrollContainer;
-        if (!root || !element?.isConnected) return false;
-        const targetElement = () => this.markerMap.get(targetId)?.element;
-        const visible = () => {
-            const target = targetElement();
-            if (!target?.isConnected) return false;
-            const rootRect = root.getBoundingClientRect();
-            const targetRect = target.getBoundingClientRect();
-            return targetRect.bottom > rootRect.top && targetRect.top < rootRect.bottom;
-        };
-        const destination = () => {
-            const target = targetElement();
-            if (!target?.isConnected) return null;
-            const targetTop = this.getTargetScrollTop(target);
-            if (!Number.isFinite(targetTop)) return null;
-            const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-            return Math.max(0, Math.min(maxScroll, targetTop));
-        };
-        const place = () => {
-            if (!valid()) return false;
-            const top = destination();
-            if (top === null) return false;
-            if (Math.abs(top - root.scrollTop) > 1) root.scrollTop = top;
-            return true;
-        };
-        // Turn off browser scroll anchoring while the virtualizer swaps rows.
-        // Without this, rows mounting/unmounting above the viewport make the
-        // browser shift scrollTop again right after the jump (notably the last
-        // node), so the view appears to bounce back.
-        this.lockVirtualAnchoring();
-        try {
-            if (!place()) return false;
-            await this.waitForMs(90);
-            if (!valid()) return false;
-            try { this.recalculateAndRenderMarkers(); } catch {}
-            if (!targetElement()?.isConnected) return false;
-            if (!visible()) {
-                if (!place()) return false;
-                await this.waitForMs(60);
-                if (!valid()) return false;
-            }
-            // One late check instead of a continuous correction loop. If the
-            // site pulls the target out of view once, put it back; if it keeps
-            // moving, let the site win rather than shaking the bubbles.
-            await this.waitForMs(180);
-            if (!valid()) return false;
-            if (!targetElement()?.isConnected) return false;
-            if (!visible()) {
-                if (!place()) return false;
-                await this.waitForMs(60);
-                if (!valid()) return false;
-            }
-            return visible();
-        } finally {
-            this.unlockVirtualAnchoring();
+    lockVirtualAnchoring(targetEl = this.scrollContainer) {
+        if (!targetEl) return;
+        if (this._anchorLockedEl && this._anchorLockedEl !== targetEl) {
+            this.unlockVirtualAnchoring(true);
         }
-    }
-
-    lockVirtualAnchoring() {
-        if (!this.scrollContainer) return;
         this.virtualAnchorLockCount = Math.max(0, Number(this.virtualAnchorLockCount) || 0) + 1;
         if (this.virtualAnchorLockCount > 1) return;
+        this._anchorLockedEl = targetEl;
         try {
-            this.virtualAnchorRestore = this.scrollContainer.style.overflowAnchor || '';
-            this.scrollContainer.style.overflowAnchor = 'none';
+            const inlineAnchor = targetEl.style.overflowAnchor;
+            this.virtualAnchorHadInline = inlineAnchor !== '';
+            this.virtualAnchorRestore = inlineAnchor || '';
+            targetEl.style.overflowAnchor = 'none';
+        } catch {}
+        try {
+            const inlineBehavior = targetEl.style.scrollBehavior;
+            this.scrollBehaviorHadInline = inlineBehavior !== '';
+            this.scrollBehaviorRestore = inlineBehavior || '';
+            targetEl.style.scrollBehavior = 'auto';
         } catch {}
     }
 
-    unlockVirtualAnchoring() {
-        if (!this.scrollContainer) {
+    unlockVirtualAnchoring(force = false) {
+        const el = this._anchorLockedEl;
+        if (!el) {
             this.virtualAnchorLockCount = 0;
             this.virtualAnchorRestore = null;
+            this.virtualAnchorHadInline = false;
+            this.scrollBehaviorRestore = null;
+            this.scrollBehaviorHadInline = false;
             return;
         }
         this.virtualAnchorLockCount = Math.max(0, Number(this.virtualAnchorLockCount) || 0);
-        if (this.virtualAnchorLockCount === 0) return;
-        this.virtualAnchorLockCount--;
-        if (this.virtualAnchorLockCount > 0) return;
+        if (!force) {
+            if (this.virtualAnchorLockCount === 0) return;
+            this.virtualAnchorLockCount--;
+            if (this.virtualAnchorLockCount > 0) return;
+        } else {
+            this.virtualAnchorLockCount = 0;
+        }
         try {
-            if (this.virtualAnchorRestore) {
-                this.scrollContainer.style.overflowAnchor = this.virtualAnchorRestore;
+            if (this.virtualAnchorHadInline) {
+                el.style.overflowAnchor = this.virtualAnchorRestore;
             } else {
-                this.scrollContainer.style.removeProperty('overflow-anchor');
+                el.style.removeProperty('overflow-anchor');
             }
         } catch {}
+        try {
+            if (this.scrollBehaviorHadInline) {
+                el.style.scrollBehavior = this.scrollBehaviorRestore;
+            } else {
+                el.style.removeProperty('scroll-behavior');
+            }
+        } catch {}
+        this._anchorLockedEl = null;
         this.virtualAnchorRestore = null;
+        this.virtualAnchorHadInline = false;
+        this.scrollBehaviorRestore = null;
+        this.scrollBehaviorHadInline = false;
+    }
+
+    // --- Real-height cache & custom stable right-edge scrollbar ---
+    isVirtualizedThreadScroller(el) {
+        try { return Boolean(el?.matches?.('.thread-scroll-container')); } catch { return false; }
+    }
+
+    getTurnWrapperForMarker(marker) {
+        if (!marker?.element?.isConnected) return null;
+        try {
+            return marker.element.closest('[data-virtualized-turn]')
+                || marker.element.closest('[data-turn-key]')
+                || marker.element;
+        } catch {
+            return marker.element;
+        }
+    }
+
+    findMarkerForTurnWrapper(wrapper) {
+        if (!wrapper?.isConnected) return null;
+        for (const m of this.mountedMarkers) {
+            if (m.element?.isConnected && (wrapper === m.element || wrapper.contains(m.element))) return m;
+        }
+        if (!this.markerByTurnElKey?.size) return null;
+        const turnNode = wrapper.matches?.('[data-turn-key]') ? wrapper : wrapper.querySelector?.('[data-turn-key]');
+        const turnKey = turnNode?.getAttribute?.('data-turn-key') || '';
+        if (turnKey) {
+            const found = this.markerByTurnElKey.get(turnKey) || this.markerByTurnElKey.get(`turn:${turnKey}:user`);
+            if (found) return found;
+        }
+        const msgNode = wrapper.querySelector?.('[data-message-id], [data-chatgpt-search-message-ids]');
+        if (msgNode) {
+            const mid = msgNode.getAttribute('data-message-id');
+            if (mid && this.markerByTurnElKey.has(mid)) return this.markerByTurnElKey.get(mid);
+            const sids = (msgNode.getAttribute('data-chatgpt-search-message-ids') || '').split(/\s+/);
+            for (const sid of sids) {
+                if (sid && this.markerByTurnElKey.has(sid)) return this.markerByTurnElKey.get(sid);
+            }
+        }
+        return null;
+    }
+
+    measureHydratedTurnHeight(wrapper, markerId) {
+        if (!wrapper?.isConnected) return null;
+        const h = wrapper.getBoundingClientRect().height;
+        if (!Number.isFinite(h) || h <= 20) return null;
+        let hasContent = false;
+        let hasAssistantContent = false;
+        try {
+            hasContent = Boolean(wrapper.querySelector(
+                '[data-content-search-unit-key], [data-message-author-role], .markdown, .whitespace-pre-wrap'
+            ));
+            hasAssistantContent = Boolean(wrapper.querySelector('.markdown, [data-message-author-role="assistant"]'));
+        } catch {
+            return null;
+        }
+        if (!hasContent) return null;
+        const prev = markerId ? this.measuredTurnHeights.get(markerId) : undefined;
+        // Guard against transient ~142px placeholder collapses overriding a real cached height
+        if (prev > 200 && h <= 165 && !hasAssistantContent) return null;
+        return h;
+    }
+
+    observeMountedTurnHeights() {
+        if (!this.scrollContainer || !this.isVirtualizedThreadScroller(this.scrollContainer)) return;
+        if (typeof ResizeObserver !== 'function') return;
+        if (!this.turnHeightObserver) {
+            this.turnHeightObserver = new ResizeObserver((entries) => {
+                let changed = false;
+                for (const entry of entries) {
+                    const wrapper = entry.target;
+                    if (!wrapper?.isConnected) continue;
+                    const marker = this.findMarkerForTurnWrapper(wrapper);
+                    if (!marker?.id) continue;
+                    const h = this.measureHydratedTurnHeight(wrapper, marker.id);
+                    if (!Number.isFinite(h)) continue;
+                    const prev = this.measuredTurnHeights.get(marker.id);
+                    if (!Number.isFinite(prev) || Math.abs(h - prev) > 2) {
+                        this.measuredTurnHeights.set(marker.id, h);
+                        if (this.measuredTurnHeights.size > 2000) {
+                            const oldest = this.measuredTurnHeights.keys().next().value;
+                            if (oldest !== undefined) this.measuredTurnHeights.delete(oldest);
+                        }
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    this.rebuildStableHeightModel();
+                    this.updateCustomScrollbar();
+                }
+            });
+        }
+        const current = new Set();
+        for (const marker of this.mountedMarkers) {
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            if (wrapper?.isConnected) current.add(wrapper);
+        }
+        for (const prevEl of this.observedTurnElements) {
+            if (!current.has(prevEl) || !prevEl.isConnected) {
+                try { this.turnHeightObserver.unobserve(prevEl); } catch {}
+                this.observedTurnElements.delete(prevEl);
+            }
+        }
+        for (const el of current) {
+            if (!this.observedTurnElements.has(el)) {
+                try {
+                    this.turnHeightObserver.observe(el);
+                    this.observedTurnElements.add(el);
+                } catch {}
+            }
+        }
+    }
+
+    recordMountedTurnHeights() {
+        if (!this.scrollContainer || !this.isVirtualizedThreadScroller(this.scrollContainer)) return false;
+        let changed = false;
+        const root = this.scrollContainer;
+        const rootRect = root.getBoundingClientRect();
+        const N = this.markers.length;
+        for (const marker of this.mountedMarkers) {
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            if (!wrapper?.isConnected) continue;
+            const h = this.measureHydratedTurnHeight(wrapper, marker.id);
+            if (Number.isFinite(h)) {
+                const prev = this.measuredTurnHeights.get(marker.id);
+                if (!Number.isFinite(prev) || Math.abs(h - prev) > 2) {
+                    this.measuredTurnHeights.set(marker.id, h);
+                    if (this.measuredTurnHeights.size > 2000) {
+                        const oldest = this.measuredTurnHeights.keys().next().value;
+                        if (oldest !== undefined) this.measuredTurnHeights.delete(oldest);
+                    }
+                    changed = true;
+                }
+            }
+            if (marker.index === 0) {
+                const rawTop = wrapper.getBoundingClientRect().top - rootRect.top + root.scrollTop;
+                if (Number.isFinite(rawTop) && rawTop >= 0 && rawTop < 600 &&
+                    (!this.hasMeasuredTopPad || Math.abs(rawTop - this.topPadPx) > 4)) {
+                    this.topPadPx = rawTop;
+                    this.hasMeasuredTopPad = true;
+                    changed = true;
+                }
+            }
+            if (N > 0 && marker.index === N - 1) {
+                const bottomInScroll = (wrapper.getBoundingClientRect().bottom - rootRect.top) + root.scrollTop;
+                const rawBottom = root.scrollHeight - bottomInScroll;
+                if (Number.isFinite(rawBottom) && rawBottom >= 0 && rawBottom < 800 &&
+                    (!this.hasMeasuredBottomPad || Math.abs(rawBottom - this.bottomPadPx) > 4)) {
+                    this.bottomPadPx = rawBottom;
+                    this.hasMeasuredBottomPad = true;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) this.rebuildStableHeightModel();
+        return changed;
+    }
+
+    computeFallbackTurnHeight() {
+        const values = [];
+        for (const v of this.measuredTurnHeights.values()) {
+            if (Number.isFinite(v) && v > 20) values.push(v);
+        }
+        if (!values.length) return 480;
+        values.sort((a, b) => a - b);
+        const rawMedian = values[values.length >> 1];
+        const trimmed = values.filter(v => v <= rawMedian * 4);
+        const med = trimmed.length ? trimmed[trimmed.length >> 1] : rawMedian;
+        return Math.max(220, Math.min(1200, med));
+    }
+
+    rebuildStableHeightModel(snap = false) {
+        const root = this.scrollContainer;
+        if (!root) return;
+        const clientH = root.clientHeight || 0;
+        const cw = root.clientWidth || 0;
+        const mountedIds = new Set();
+        const liveHeights = new Map();
+
+        for (const marker of this.mountedMarkers) {
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            if (!wrapper?.isConnected) continue;
+            const h = this.measureHydratedTurnHeight(wrapper, marker.id);
+            if (Number.isFinite(h)) {
+                mountedIds.add(marker.id);
+                liveHeights.set(marker.id, h);
+                this.measuredTurnHeights.set(marker.id, h);
+            }
+        }
+
+        if (this.cachedContentWidth > 0 && cw > 0 && Math.abs(cw - this.cachedContentWidth) > 24) {
+            const scale = Math.max(0.65, Math.min(1.5, this.cachedContentWidth / cw));
+            for (const [k, v] of this.measuredTurnHeights.entries()) {
+                if (!mountedIds.has(k) && Number.isFinite(v)) {
+                    this.measuredTurnHeights.set(k, Math.max(60, v * scale));
+                }
+            }
+            snap = true;
+        }
+        if (cw > 0) this.cachedContentWidth = cw;
+
+        const fallbackH = this.computeFallbackTurnHeight();
+        const N = this.markers.length;
+        const prefix = new Array(N);
+        const heights = new Array(N);
+        let y = this.hasMeasuredTopPad ? this.topPadPx : 0;
+        for (let i = 0; i < N; i++) {
+            const id = this.markers[i].id;
+            const h = liveHeights.get(id) ?? this.measuredTurnHeights.get(id) ?? fallbackH;
+            prefix[i] = y;
+            heights[i] = h;
+            y += h;
+        }
+        this.stablePrefixOffsets = prefix;
+        this.stableTurnHeights = heights;
+        const bottomPad = this.hasMeasuredBottomPad ? this.bottomPadPx : 140;
+        this.stableHeightTarget = N > 0
+            ? Math.max(clientH, y + bottomPad)
+            : Math.max(clientH, root.scrollHeight || 0);
+
+        if (snap || !this.stableHeightDisplay) {
+            this.stableHeightDisplay = this.stableHeightTarget;
+            if (this.stableHeightRafId !== null) {
+                try { cancelAnimationFrame(this.stableHeightRafId); } catch {}
+                this.stableHeightRafId = null;
+            }
+        } else if (!this.customScrollbarDragging && Math.abs(this.stableHeightTarget - this.stableHeightDisplay) >= 1) {
+            this.scheduleStableHeightDamp();
+        }
+    }
+
+    scheduleStableHeightDamp() {
+        if (this.stableHeightRafId !== null) return;
+        this.stableHeightRafId = requestAnimationFrame(() => {
+            this.stableHeightRafId = null;
+            if (this.customScrollbarDragging) return;
+            const diff = this.stableHeightTarget - this.stableHeightDisplay;
+            if (Math.abs(diff) < 1) {
+                this.stableHeightDisplay = this.stableHeightTarget;
+                this.updateCustomScrollbar();
+                return;
+            }
+            this.stableHeightDisplay += diff * 0.18;
+            this.updateCustomScrollbar();
+            this.scheduleStableHeightDamp();
+        });
+    }
+
+    computeStableScrollProgress() {
+        const root = this.scrollContainer;
+        if (!root) return 0;
+        const clientH = root.clientHeight || 0;
+        const maxMainScroll = Math.max(0, root.scrollHeight - clientH);
+        const scrollTop = root.scrollTop;
+        if (maxMainScroll <= 2) return 0;
+        if (scrollTop <= 2) return 0;
+        if (scrollTop >= maxMainScroll - 2) return 1;
+        if (!this.markers.length || !this.stablePrefixOffsets.length || this.stableHeightTarget <= clientH + 1) {
+            return Math.max(0, Math.min(1, scrollTop / Math.max(1, maxMainScroll)));
+        }
+        const rootTop = root.getBoundingClientRect().top;
+        let covering = null;
+        let lastAbove = null;
+        let firstBelow = null;
+        for (const marker of this.mountedMarkers) {
+            const idx = Number.isInteger(marker.index) ? marker.index : this.markers.indexOf(marker);
+            if (idx < 0 || idx >= this.stablePrefixOffsets.length) continue;
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            if (!wrapper?.isConnected) continue;
+            const wr = wrapper.getBoundingClientRect();
+            if (wr.height <= 4) continue;
+            if (wr.top <= rootTop + 1 && wr.bottom > rootTop + 1) {
+                covering = { idx, wr };
+                break;
+            }
+            if (wr.bottom <= rootTop + 1) {
+                if (!lastAbove || idx > lastAbove.idx) lastAbove = { idx, wr };
+            } else if (!firstBelow || idx < firstBelow.idx) {
+                firstBelow = { idx, wr };
+            }
+        }
+        const sMax = Math.max(1, this.stableHeightTarget - clientH);
+        let sVirtual;
+        if (covering) {
+            const u = Math.max(0, Math.min(1, (rootTop - covering.wr.top) / Math.max(1, covering.wr.height)));
+            sVirtual = this.stablePrefixOffsets[covering.idx] + u * this.stableTurnHeights[covering.idx];
+        } else if (firstBelow && firstBelow.idx === 0) {
+            const gap = Math.max(0, firstBelow.wr.top - rootTop);
+            sVirtual = Math.max(0, this.stablePrefixOffsets[0] - gap);
+        } else if (lastAbove && firstBelow) {
+            const endAbove = this.stablePrefixOffsets[lastAbove.idx] + this.stableTurnHeights[lastAbove.idx];
+            const startBelow = this.stablePrefixOffsets[firstBelow.idx];
+            const pxSpan = Math.max(1, firstBelow.wr.top - lastAbove.wr.bottom);
+            const t = Math.max(0, Math.min(1, (rootTop - lastAbove.wr.bottom) / pxSpan));
+            sVirtual = endAbove + t * (startBelow - endAbove);
+        } else if (lastAbove && lastAbove.idx === this.markers.length - 1) {
+            const endLast = this.stablePrefixOffsets[lastAbove.idx] + this.stableTurnHeights[lastAbove.idx];
+            sVirtual = Math.min(sMax, endLast + Math.max(0, rootTop - lastAbove.wr.bottom));
+        } else {
+            return Math.max(0, Math.min(1, scrollTop / Math.max(1, maxMainScroll)));
+        }
+        return Math.max(0, Math.min(1, sVirtual / sMax));
+    }
+
+    computeMarkerJumpProgress(targetId, focusOffset = 0) {
+        const root = this.scrollContainer;
+        const marker = this.markerMap.get(targetId);
+        if (!root || !marker || !this.markers.length) return this.customScrollbarCurrentP;
+        const idx = Number.isInteger(marker.index) ? marker.index : this.markers.indexOf(marker);
+        if (idx <= 0) return 0;
+        if (idx >= this.markers.length - 1) return 1;
+        const clientH = root.clientHeight || 0;
+        const sMax = Math.max(1, this.stableHeightTarget - clientH);
+        if (idx >= this.stablePrefixOffsets.length || this.stableHeightTarget <= clientH + 1) {
+            return Math.max(0, Math.min(1, marker.baseN ?? marker.n ?? 0));
+        }
+        let anchorOffsetWithinTurn = 16;
+        if (marker.element?.isConnected) {
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            const anchor = this.resolveTurnScrollAnchor(marker.element) || marker.element;
+            if (wrapper?.isConnected && anchor?.isConnected) {
+                const raw = anchor.getBoundingClientRect().top - wrapper.getBoundingClientRect().top;
+                if (Number.isFinite(raw) && raw >= 0 && raw < 200) anchorOffsetWithinTurn = raw;
+            }
+        }
+        const sTarget = Math.max(0, this.stablePrefixOffsets[idx] + anchorOffsetWithinTurn - focusOffset);
+        return Math.max(0, Math.min(1, sTarget / sMax));
+    }
+
+    resolveScrollTopForVirtualRatio(p, wantMeta = false) {
+        const root = this.scrollContainer;
+        if (!root) return wantMeta ? null : NaN;
+        const clamped = Math.max(0, Math.min(1, Number(p) || 0));
+        const clientH = root.clientHeight || 0;
+        const maxMainScroll = Math.max(0, root.scrollHeight - clientH);
+        if (clamped <= 0.002) return wantMeta ? { mounted: true, top: 0 } : 0;
+        if (clamped >= 0.998) return wantMeta ? { mounted: true, top: maxMainScroll } : maxMainScroll;
+        if (!this.markers.length || !this.stablePrefixOffsets.length || this.stableHeightTarget <= clientH + 1) {
+            const top = Math.max(0, Math.min(maxMainScroll, clamped * maxMainScroll));
+            return wantMeta ? { mounted: false, top } : top;
+        }
+        const sMax = Math.max(0, this.stableHeightTarget - clientH);
+        const sTarget = clamped * sMax;
+        const idx = Math.max(0, Math.min(this.markers.length - 1, this.upperBound(this.stablePrefixOffsets, sTarget)));
+        const h = Math.max(1, this.stableTurnHeights[idx] || 1);
+        const u = Math.max(0, Math.min(1, (sTarget - this.stablePrefixOffsets[idx]) / h));
+        const marker = this.markers[idx];
+        if (marker?.element?.isConnected) {
+            const wrapper = this.getTurnWrapperForMarker(marker);
+            if (wrapper?.isConnected) {
+                const rootRect = root.getBoundingClientRect();
+                const wr = wrapper.getBoundingClientRect();
+                const top = Math.max(0, Math.min(maxMainScroll, (wr.top - rootRect.top + root.scrollTop) + u * wr.height));
+                return wantMeta ? { mounted: true, top } : top;
+            }
+        }
+        const keys = marker ? this.getMarkerNavigationKeys(marker) : [];
+        if (keys.length) {
+            const frame = this.getScrollFrame();
+            const result = this.requestVirtualOffset(keys);
+            if (result?.accepted && Number.isFinite(result.offset) && frame && this.framesEqual(frame, result.frame)) {
+                const itemH = (Number.isFinite(result.height) && result.height > 0) ? result.height : h;
+                const top = Math.max(0, Math.min(maxMainScroll, result.offset + u * itemH));
+                return wantMeta ? { mounted: false, top } : top;
+            }
+        }
+        const fallback = Math.max(0, Math.min(maxMainScroll, clamped * maxMainScroll));
+        return wantMeta ? { mounted: false, top: fallback } : fallback;
+    }
+
+    scrollToVirtualRatio(p) {
+        const root = this.scrollContainer;
+        if (!root) return;
+        const targetTop = this.resolveScrollTopForVirtualRatio(p, false);
+        if (Number.isFinite(targetTop) && Math.abs(targetTop - root.scrollTop) > 0.5) {
+            root.scrollTop = targetTop;
+        }
+    }
+
+    injectCustomScrollbar() {
+        try {
+            let rail = document.querySelector('.chatgpt-tl-scrollbar');
+            if (!rail) {
+                rail = document.createElement('div');
+                rail.className = 'chatgpt-tl-scrollbar';
+                rail.setAttribute('aria-hidden', 'true');
+                const thumb = document.createElement('div');
+                thumb.className = 'chatgpt-tl-scrollbar-thumb';
+                rail.appendChild(thumb);
+                document.body.appendChild(rail);
+            }
+            const thumb = rail.querySelector('.chatgpt-tl-scrollbar-thumb');
+            if (!rail.isConnected || !thumb) return false;
+            this.ui.customScrollbar = rail;
+            this.ui.customScrollbarThumb = thumb;
+            this.attachCustomScrollbarListeners();
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    attachCustomScrollbarListeners() {
+        const rail = this.ui.customScrollbar;
+        const thumb = this.ui.customScrollbarThumb;
+        if (!rail || !thumb) return;
+        this.detachCustomScrollbarListeners();
+        this.onCustomScrollbarEnter = () => {
+            this.customScrollbarHovering = true;
+            this.revealCustomScrollbar();
+        };
+        this.onCustomScrollbarLeave = () => {
+            this.customScrollbarHovering = false;
+            this.scheduleCustomScrollbarIdle();
+        };
+        this.onCustomScrollbarWheel = (ev) => {
+            if (!this.scrollContainer) return;
+            try { ev.preventDefault(); } catch {}
+            this.scrollContainer.scrollTop += ev.deltaY || 0;
+            this.scheduleScrollSync(true);
+        };
+        this.onCustomScrollbarThumbDown = (ev) => {
+            if (typeof ev.button === 'number' && ev.button !== 0) return;
+            if (!this.scrollContainer || !this.ui.customScrollbar) return;
+            try { ev.preventDefault(); ev.stopPropagation(); } catch {}
+            this.cancelVirtualJump();
+            this.activeTargetHoldId = null;
+            this.activeTargetHoldUntil = 0;
+            this.lockVirtualAnchoring(this.scrollContainer);
+            this.customScrollbarDragging = true;
+            this.customScrollbarDragStartY = ev.clientY;
+            this.customScrollbarDragStartThumbY = this.customScrollbarCurrentThumbY;
+            this.customScrollbarDragP = this.customScrollbarCurrentP;
+            rail.classList.add('dragging');
+            this.revealCustomScrollbar();
+            try { thumb.setPointerCapture(ev.pointerId); } catch {}
+            this.onCustomScrollbarMove = (e) => this.handleCustomScrollbarDrag(e);
+            this.onCustomScrollbarUp = () => this.endCustomScrollbarDrag();
+            this.onCustomScrollbarCancel = () => this.endCustomScrollbarDrag();
+            window.addEventListener('pointermove', this.onCustomScrollbarMove);
+            window.addEventListener('pointerup', this.onCustomScrollbarUp, { once: true });
+            window.addEventListener('pointercancel', this.onCustomScrollbarCancel, { once: true });
+        };
+        this.onCustomScrollbarRailDown = (ev) => {
+            if (ev.target === thumb || (typeof ev.button === 'number' && ev.button !== 0)) return;
+            if (!this.scrollContainer || !this.ui.customScrollbar) return;
+            try { ev.preventDefault(); ev.stopPropagation(); } catch {}
+            const railRect = rail.getBoundingClientRect();
+            const thumbH = this.customScrollbarCurrentThumbH || 32;
+            const maxThumbY = Math.max(1, railRect.height - thumbH);
+            const targetY = Math.max(0, Math.min(maxThumbY, ev.clientY - railRect.top - thumbH / 2));
+            const clickP = targetY / maxThumbY;
+            this.startVirtualRatioGlide(clickP);
+        };
+        try {
+            rail.addEventListener('pointerenter', this.onCustomScrollbarEnter);
+            rail.addEventListener('pointerleave', this.onCustomScrollbarLeave);
+            rail.addEventListener('wheel', this.onCustomScrollbarWheel, { passive: false });
+            thumb.addEventListener('pointerdown', this.onCustomScrollbarThumbDown);
+            rail.addEventListener('pointerdown', this.onCustomScrollbarRailDown);
+        } catch {}
+    }
+
+    detachCustomScrollbarListeners() {
+        const rail = this.ui.customScrollbar;
+        const thumb = this.ui.customScrollbarThumb;
+        if (rail && this.onCustomScrollbarEnter) { try { rail.removeEventListener('pointerenter', this.onCustomScrollbarEnter); } catch {} }
+        if (rail && this.onCustomScrollbarLeave) { try { rail.removeEventListener('pointerleave', this.onCustomScrollbarLeave); } catch {} }
+        if (rail && this.onCustomScrollbarWheel) { try { rail.removeEventListener('wheel', this.onCustomScrollbarWheel); } catch {} }
+        if (thumb && this.onCustomScrollbarThumbDown) { try { thumb.removeEventListener('pointerdown', this.onCustomScrollbarThumbDown); } catch {} }
+        if (rail && this.onCustomScrollbarRailDown) { try { rail.removeEventListener('pointerdown', this.onCustomScrollbarRailDown); } catch {} }
+        this.onCustomScrollbarEnter = this.onCustomScrollbarLeave = this.onCustomScrollbarWheel = null;
+        this.onCustomScrollbarThumbDown = this.onCustomScrollbarRailDown = null;
+    }
+
+    handleCustomScrollbarDrag(e) {
+        if (!this.customScrollbarDragging || !this.scrollContainer) return;
+        try { e.preventDefault(); } catch {}
+        const trackH = this.customScrollbarTrackH || 1;
+        const thumbH = this.customScrollbarCurrentThumbH || 32;
+        const maxThumbY = Math.max(0, trackH - thumbH);
+        const deltaY = e.clientY - this.customScrollbarDragStartY;
+        const nextY = Math.max(0, Math.min(maxThumbY, this.customScrollbarDragStartThumbY + deltaY));
+        const dragP = maxThumbY > 0 ? nextY / maxThumbY : 0;
+        this.customScrollbarDragP = dragP;
+        this.customScrollbarPendingP = dragP;
+        this.updateCustomScrollbar();
+        if (this.customScrollbarDragRafId === null) {
+            this.customScrollbarDragRafId = requestAnimationFrame(() => {
+                this.customScrollbarDragRafId = null;
+                if (!this.customScrollbarDragging || this.customScrollbarPendingP === null) return;
+                const p = this.customScrollbarPendingP;
+                this.customScrollbarPendingP = null;
+                this.scrollToVirtualRatio(p);
+            });
+        }
+    }
+
+    endCustomScrollbarDrag() {
+        const wasDragging = this.customScrollbarDragging;
+        this.customScrollbarDragging = false;
+        this.customScrollbarPendingP = null;
+        if (this.customScrollbarDragRafId !== null) {
+            try { cancelAnimationFrame(this.customScrollbarDragRafId); } catch {}
+            this.customScrollbarDragRafId = null;
+        }
+        if (this.onCustomScrollbarMove) { try { window.removeEventListener('pointermove', this.onCustomScrollbarMove); } catch {} }
+        if (this.onCustomScrollbarUp) { try { window.removeEventListener('pointerup', this.onCustomScrollbarUp); } catch {} }
+        if (this.onCustomScrollbarCancel) { try { window.removeEventListener('pointercancel', this.onCustomScrollbarCancel); } catch {} }
+        this.onCustomScrollbarMove = this.onCustomScrollbarUp = this.onCustomScrollbarCancel = null;
+        if (this.ui.customScrollbar) {
+            try { this.ui.customScrollbar.classList.remove('dragging'); } catch {}
+        }
+        if (wasDragging) {
+            this.unlockVirtualAnchoring();
+            this.scheduleCustomScrollbarIdle();
+            this.rebuildStableHeightModel();
+            this.scheduleScrollSync();
+        }
+    }
+
+    syncCustomScrollbarBinding() {
+        const useCustom = this.isVirtualizedThreadScroller(this.scrollContainer);
+        if (useCustom && this.injectCustomScrollbar()) {
+            if (this._scrollbarHiddenEl && this._scrollbarHiddenEl !== this.scrollContainer) {
+                this.releaseNativeScrollbarHide();
+            }
+            try {
+                this.scrollContainer.setAttribute('data-cgpt-tl-hide-scrollbar', '1');
+                this._scrollbarHiddenEl = this.scrollContainer;
+            } catch {}
+            try { this.ui.timelineBar?.removeAttribute('data-native-scrollbar'); } catch {}
+            if (typeof ResizeObserver === 'function') {
+                if (!this.scrollContainerResizeObserver) {
+                    this.scrollContainerResizeObserver = new ResizeObserver(() => {
+                        this.rebuildStableHeightModel();
+                        this.updateCustomScrollbar();
+                    });
+                }
+                try {
+                    this.scrollContainerResizeObserver.disconnect();
+                    this.scrollContainerResizeObserver.observe(this.scrollContainer);
+                } catch {}
+            }
+            this.updateCustomScrollbar();
+            return;
+        }
+        // Fallback for legacy non-virtualized layouts (or if custom scrollbar failed to mount)
+        this.releaseNativeScrollbarHide();
+        this.removeCustomScrollbar();
+        try { this.ui.timelineBar?.setAttribute('data-native-scrollbar', 'visible'); } catch {}
+    }
+
+    releaseNativeScrollbarHide() {
+        if (this._scrollbarHiddenEl) {
+            try { this._scrollbarHiddenEl.removeAttribute('data-cgpt-tl-hide-scrollbar'); } catch {}
+            this._scrollbarHiddenEl = null;
+        }
+    }
+
+    removeCustomScrollbar() {
+        this.endCustomScrollbarDrag();
+        this.detachCustomScrollbarListeners();
+        if (this.customScrollbarIdleTimer) {
+            try { clearTimeout(this.customScrollbarIdleTimer); } catch {}
+            this.customScrollbarIdleTimer = null;
+        }
+        try { this.ui.customScrollbar?.remove(); } catch {}
+        this.ui.customScrollbar = null;
+        this.ui.customScrollbarThumb = null;
+        this.customScrollbarVisible = false;
+        this.customScrollbarHovering = false;
+        this.customScrollbarLastRect = { left: -1, top: -1, height: -1 };
+    }
+
+    revealCustomScrollbar() {
+        if (!this.ui.customScrollbar || !this.customScrollbarVisible) return;
+        this.ui.customScrollbar.classList.add('visible');
+        this.ui.customScrollbar.classList.remove('idle');
+        this.scheduleCustomScrollbarIdle();
+    }
+
+    scheduleCustomScrollbarIdle() {
+        if (this.customScrollbarIdleTimer) {
+            try { clearTimeout(this.customScrollbarIdleTimer); } catch {}
+            this.customScrollbarIdleTimer = null;
+        }
+        if (!this.ui.customScrollbar || !this.customScrollbarVisible || this.customScrollbarDragging || this.customScrollbarHovering) return;
+        this.customScrollbarIdleTimer = setTimeout(() => {
+            this.customScrollbarIdleTimer = null;
+            if (!this.ui.customScrollbar || !this.customScrollbarVisible || this.customScrollbarDragging || this.customScrollbarHovering) return;
+            this.ui.customScrollbar.classList.remove('visible');
+            this.ui.customScrollbar.classList.add('idle');
+        }, this.customScrollbarIdleDelay);
+    }
+
+    positionCustomScrollbar() {
+        const rail = this.ui.customScrollbar;
+        const root = this.scrollContainer;
+        if (!rail || !root?.isConnected) return 0;
+        const rect = root.getBoundingClientRect();
+        const topInset = Math.max(4, this.detectStickyHeaderHeight());
+        const bottomInset = 4;
+        const left = Math.round(rect.right - 12);
+        const top = Math.round(rect.top + topInset);
+        const height = Math.max(0, Math.round(rect.height - topInset - bottomInset));
+        const prev = this.customScrollbarLastRect;
+        if (prev.left !== left || prev.top !== top || prev.height !== height) {
+            rail.style.left = `${left}px`;
+            rail.style.top = `${top}px`;
+            rail.style.height = `${height}px`;
+            this.customScrollbarLastRect = { left, top, height };
+        }
+        this.customScrollbarTrackH = height;
+        return height;
+    }
+
+    updateCustomScrollbar() {
+        const rail = this.ui.customScrollbar;
+        const thumb = this.ui.customScrollbarThumb;
+        const root = this.scrollContainer;
+        if (!rail || !thumb || !root?.isConnected) return;
+        const railH = this.positionCustomScrollbar();
+        const clientH = root.clientHeight || 0;
+        const maxMainScroll = Math.max(0, root.scrollHeight - clientH);
+        const stableH = Math.max(clientH, this.stableHeightDisplay || this.stableHeightTarget || root.scrollHeight || 0);
+        const isScrollable = (stableH > clientH + 4) || (maxMainScroll > 4);
+        if (!isScrollable || railH <= 0) {
+            this.customScrollbarVisible = false;
+            rail.classList.remove('visible', 'idle');
+            if (this.customScrollbarIdleTimer) {
+                try { clearTimeout(this.customScrollbarIdleTimer); } catch {}
+                this.customScrollbarIdleTimer = null;
+            }
+            return;
+        }
+        const wasHidden = !this.customScrollbarVisible;
+        this.customScrollbarVisible = true;
+        if (wasHidden) this.revealCustomScrollbar();
+
+        let p;
+        if (this.customScrollbarDragging) {
+            p = this.customScrollbarDragP;
+        } else if (this.customScrollbarJumpOverrideP !== null) {
+            p = this.customScrollbarJumpOverrideP;
+        } else {
+            p = this.computeStableScrollProgress();
+        }
+        this.customScrollbarCurrentP = Math.max(0, Math.min(1, p));
+        const ratioVisible = Math.min(1, clientH / Math.max(1, clientH, stableH));
+        const thumbH = Math.round(Math.max(32, Math.min(railH, railH * ratioVisible)));
+        const maxThumbY = Math.max(0, railH - thumbH);
+        const thumbY = this.customScrollbarCurrentP * maxThumbY;
+        if (thumbH !== this.customScrollbarCurrentThumbH) {
+            thumb.style.height = `${thumbH}px`;
+            this.customScrollbarCurrentThumbH = thumbH;
+        }
+        this.customScrollbarCurrentThumbY = thumbY;
+        thumb.style.transform = `translateY(${thumbY.toFixed(2)}px)`;
     }
 
     waitForMs(ms) {
@@ -1858,138 +3012,6 @@ class TimelineManager {
             this.scrollContainer.scrollTop = destination;
         }
         return true;
-    }
-
-    smoothScrollTo(targetElement, duration = 600) {
-        this.cancelSmoothScroll();
-        this.cancelScrollCorrection();
-        this.lockScrollAnchoring();
-        const session = this.smoothScrollSession;
-        const container = this.scrollContainer;
-        const nowBase = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-        this.suppressActiveUntil = nowBase + duration + 1800;
-        const startPosition = this.scrollContainer.scrollTop;
-        const targetPosition = this.getTargetScrollTop(targetElement);
-        if (!Number.isFinite(targetPosition) || Math.abs(targetPosition - startPosition) <= 1) {
-            this.isScrolling = false;
-            this.smoothScrollRafId = null;
-            this.suppressActiveUntil = 0;
-            this.unlockScrollAnchoring();
-            this.scheduleScrollSync();
-            return;
-        }
-        let startTime = null;
-        const animation = (currentTime) => {
-            if (session !== this.smoothScrollSession || !this.scrollContainer || this.scrollContainer !== container) return;
-            this.isScrolling = true;
-            if (startTime === null) startTime = currentTime;
-            const timeElapsed = currentTime - startTime;
-            const liveTargetPosition = this.getTargetScrollTop(targetElement);
-            const effectiveTarget = Number.isFinite(liveTargetPosition) ? liveTargetPosition : targetPosition;
-            const liveDistance = effectiveTarget - startPosition;
-            const run = this.easeInOutQuad(timeElapsed, startPosition, liveDistance, duration);
-            this.scrollContainer.scrollTop = run;
-            if (timeElapsed < duration) {
-                this.smoothScrollRafId = requestAnimationFrame(animation);
-            } else {
-                const finalTargetPosition = this.getTargetScrollTop(targetElement);
-                this.scrollContainer.scrollTop = Number.isFinite(finalTargetPosition) ? finalTargetPosition : effectiveTarget;
-                this.correctScrollPositionNow(targetElement, 6);
-                this.isScrolling = false;
-                this.smoothScrollRafId = null;
-                this.beginScrollCorrection(targetElement, {
-                    reason: 'timeline-click'
-                });
-            }
-        };
-        this.smoothScrollRafId = requestAnimationFrame(animation);
-    }
-
-    correctScrollPositionNow(targetElement, maxWrites = 6) {
-        if (!this.scrollContainer || !targetElement) return false;
-        let wrote = false;
-        for (let i = 0; i < maxWrites; i++) {
-            const targetTop = this.getTargetScrollTop(targetElement);
-            if (!Number.isFinite(targetTop)) break;
-            const delta = targetTop - this.scrollContainer.scrollTop;
-            if (Math.abs(delta) <= 1) break;
-            this.scrollContainer.scrollTop = targetTop;
-            wrote = true;
-            try { targetElement.getBoundingClientRect(); } catch {}
-        }
-        return wrote;
-    }
-
-    beginScrollCorrection(targetElement, options = {}) {
-        if (!this.scrollContainer || !targetElement) return;
-        this.cancelScrollCorrection();
-        this.lockScrollAnchoring();
-        const session = this.scrollCorrectionSession;
-        const wantedTurnId = String(options.wantedTurnId || this.getMarkerIdForElement(targetElement) || '').trim() || null;
-        const nowBase = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-        const deadline = nowBase + Math.max(400, Number(options.durationMs) || 1800);
-        let stableFrames = 0;
-        this.suppressActiveUntil = deadline;
-
-        const tick = () => {
-            if (session !== this.scrollCorrectionSession || !this.scrollContainer) return;
-            if (!targetElement?.isConnected) {
-                this.scrollCorrectionRafId = null;
-                this.suppressActiveUntil = 0;
-                this.unlockScrollAnchoring();
-                return;
-            }
-            const targetTop = this.getTargetScrollTop(targetElement);
-            if (!Number.isFinite(targetTop)) {
-                this.scrollCorrectionRafId = null;
-                this.suppressActiveUntil = 0;
-                this.unlockScrollAnchoring();
-                return;
-            }
-            const currentTop = this.scrollContainer.scrollTop;
-            const delta = targetTop - currentTop;
-            const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-            const decision = InitialJumpUtils.evaluateScrollCorrection({
-                delta,
-                stableFrames,
-                now,
-                deadline
-            });
-            if (decision.needsWrite) {
-                this.scrollContainer.scrollTop = targetTop;
-                stableFrames = 0;
-            } else {
-                stableFrames++;
-            }
-
-            if (wantedTurnId) {
-                this.activeTurnId = wantedTurnId;
-                this.pendingActiveId = null;
-                this.updateActiveDotUI();
-            }
-            this.refreshMarkerScrollPositions();
-            this.syncTimelineTrackToMain();
-            this.updateVirtualRangeAndRender();
-
-            if (decision.shouldContinue) {
-                this.scrollCorrectionRafId = requestAnimationFrame(tick);
-                return;
-            }
-
-            this.scrollCorrectionRafId = null;
-            this.suppressActiveUntil = 0;
-            this.unlockScrollAnchoring();
-            this.scheduleScrollSync();
-        };
-
-        this.scrollCorrectionRafId = requestAnimationFrame(tick);
-    }
-    
-    easeInOutQuad(t, b, c, d) {
-        t /= d / 2;
-        if (t < 1) return c / 2 * t * t + b;
-        t--;
-        return -c / 2 * (t * (t - 2) - 1) + b;
     }
 
     updateActiveDotUI() {
@@ -2114,6 +3136,10 @@ class TimelineManager {
         const tip = this.ui.tooltip;
         tip.classList.remove('visible');
         let fullText = (dot.getAttribute('aria-label') || '').trim();
+        if (!fullText) {
+            tip.setAttribute('aria-hidden', 'true');
+            return;
+        }
         try {
             const id = dot.dataset.targetTurnId;
             if (id && this.starred.has(id)) {
@@ -2123,7 +3149,7 @@ class TimelineManager {
         const p = this.computePlacementInfo(dot);
         const layout = this.truncateToThreeLines(fullText, p.width, true);
         tip.textContent = layout.text;
-        this.placeTooltipAt(dot, p.placement, p.width, layout.height);
+        this.placeTooltipAt(dot, p.placement, layout.width || p.width, layout.height);
         tip.setAttribute('aria-hidden', 'false');
         // T1: next frame add visible for non-geometric animation only
         if (this.showRafId !== null) {
@@ -2160,7 +3186,7 @@ class TimelineManager {
         const vh = window.innerHeight;
         const arrowOut = this.getCSSVarNumber(tip, '--timeline-tooltip-arrow-outside', 6);
         const baseGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-visual', 12);
-        const boxGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-box', 8);
+        const boxGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-box', 6);
         const gap = baseGap + Math.max(0, arrowOut) + Math.max(0, boxGap);
         const viewportPad = 8;
 
@@ -2212,6 +3238,10 @@ class TimelineManager {
         if (!isVisible) return;
 
         let fullText = (dot.getAttribute('aria-label') || '').trim();
+        if (!fullText) {
+            this.hideTooltip(true);
+            return;
+        }
         try {
             const id = dot.dataset.targetTurnId;
             if (id && this.starred.has(id)) fullText = `★ ${fullText}`;
@@ -2219,7 +3249,7 @@ class TimelineManager {
         const p = this.computePlacementInfo(dot);
         const layout = this.truncateToThreeLines(fullText, p.width, true);
         tip.textContent = layout.text;
-        this.placeTooltipAt(dot, p.placement, p.width, layout.height);
+        this.placeTooltipAt(dot, p.placement, layout.width || p.width, layout.height);
     }
 
     // --- Long-canvas geometry and virtualization (Linked mode) ---
@@ -2291,21 +3321,63 @@ class TimelineManager {
         }
     }
 
-    syncTimelineTrackToMain() {
+    syncTimelineTrackToMain(cachedPairs = null) {
         if (this.sliderDragging) return; // do not override when user drags slider
         if (!this.ui.track || !this.scrollContainer || !this.contentHeight) return;
-        const scrollTop = this.scrollContainer.scrollTop;
-        const ref = this.getActiveReferenceY(scrollTop);
-        const pairs = this.getMountedMarkerPairs();
-        if (!pairs.length) return;
-        const livePositions = pairs.map(pair => pair.position);
-        const visualRatios = pairs.map(pair => pair.ratio);
-        const r = InitialJumpUtils.mapLiveReferenceToVisualRatio({
-            livePositions,
-            visualRatios,
-            referenceY: ref
-        });
         const maxScroll = Math.max(0, this.contentHeight - (this.ui.track.clientHeight || 0));
+        // During an active jump, track the target marker ratio smoothly instead
+        // of bouncing around as ChatGPT swaps virtualized rows.
+        if (this.virtualJumpActive && this.virtualJumpTargetId) {
+            const targetMarker = this.markerMap.get(this.virtualJumpTargetId);
+            if (targetMarker) {
+                const targetRatio = Math.max(0, Math.min(1, targetMarker.baseN ?? targetMarker.n ?? 0));
+                const jumpTarget = Math.round(targetRatio * maxScroll);
+                if (Math.abs((this.ui.track.scrollTop || 0) - jumpTarget) > 1) {
+                    this.ui.track.scrollTop = jumpTarget;
+                }
+                return;
+            }
+        }
+        const scrollTop = this.scrollContainer.scrollTop;
+        const maxMainScroll = Math.max(0, this.scrollContainer.scrollHeight - this.scrollContainer.clientHeight);
+        let r;
+        if (maxMainScroll <= 0) {
+            r = 0;
+        } else {
+            const focusOffset = this.getScrollFocusOffset();
+            const baseRef = focusOffset + 2;
+            const ref = scrollTop + baseRef;
+            const pairs = cachedPairs || this.getMountedMarkerPairs(null, focusOffset);
+            if (!pairs.length) {
+                r = Math.max(0, Math.min(1, scrollTop / maxMainScroll));
+            } else {
+                const firstPair = pairs[0];
+                const lastPair = pairs[pairs.length - 1];
+                if (ref < firstPair.position) {
+                    if (firstPair.markerIndex > 0) {
+                        const span = Math.max(1, firstPair.position - baseRef);
+                        const progress = Math.max(0, Math.min(1, (ref - baseRef) / span));
+                        r = Math.max(0, Math.min(1, firstPair.ratio * progress));
+                    } else {
+                        r = 0;
+                    }
+                } else if (ref > lastPair.position && lastPair.markerIndex < this.markers.length - 1) {
+                    const endRef = Math.max(lastPair.position + 1, maxMainScroll + baseRef);
+                    const progress = Math.max(0, Math.min(1, (ref - lastPair.position) / (endRef - lastPair.position)));
+                    r = Math.max(0, Math.min(1, lastPair.ratio + (1 - lastPair.ratio) * progress));
+                } else if (ref > lastPair.position) {
+                    r = Math.max(0, Math.min(1, lastPair.ratio));
+                } else {
+                    const livePositions = pairs.map(pair => pair.position);
+                    const visualRatios = pairs.map(pair => pair.ratio);
+                    r = InitialJumpUtils.mapLiveReferenceToVisualRatio({
+                        livePositions,
+                        visualRatios,
+                        referenceY: ref
+                    });
+                }
+            }
+        }
         const target = Math.round(r * maxScroll);
         if (Math.abs((this.ui.track.scrollTop || 0) - target) > 1) {
             this.ui.track.scrollTop = target;
@@ -2341,11 +3413,18 @@ class TimelineManager {
                 if (m && m.dotElement) { try { m.dotElement.remove(); } catch {} m.dotElement = null; }
             }
         } else {
-            (this.ui.trackContent || this.ui.timelineBar).querySelectorAll('.timeline-dot').forEach(n => n.remove());
-            this.markers.forEach(m => { m.dotElement = null; });
+            // Reconcile without nuking reused dots inside [start, end]
+            for (let i = 0; i < len; i++) {
+                if (i >= start && i <= end) continue;
+                const m = this.markers[i];
+                if (m && m.dotElement) { try { m.dotElement.remove(); } catch {} m.dotElement = null; }
+            }
         }
 
-        const frag = document.createDocumentFragment();
+        // Reconcile dots in [start, end] while preserving visual DOM order
+        // (for keyboard Tab / screen-reader navigation) without touching
+        // already-ordered reused nodes (so hover/focus/long-press stay intact).
+        let cursor = this.ui.trackContent.firstElementChild;
         for (let i = start; i <= end; i++) {
             const marker = this.markers[i];
             if (!marker) continue;
@@ -2369,23 +3448,26 @@ class TimelineManager {
                     dot.setAttribute('aria-pressed', marker.starred ? 'true' : 'false');
                 } catch {}
                 marker.dotElement = dot;
-                frag.appendChild(dot);
+                this.ui.trackContent.insertBefore(dot, cursor || null);
             } else {
-                try { marker.dotElement.style.setProperty('--n', String(marker.n || 0)); } catch {}
+                const dot = marker.dotElement;
+                try { dot.style.setProperty('--n', String(marker.n || 0)); } catch {}
                 if (this.usePixelTop) {
-                    marker.dotElement.style.top = `${Math.round(this.yPositions[i])}px`;
+                    dot.style.top = `${Math.round(this.yPositions[i])}px`;
                 }
                 try {
-                    marker.dotElement.classList.toggle('starred', !!marker.starred);
-                    marker.dotElement.setAttribute('aria-pressed', marker.starred ? 'true' : 'false');
+                    dot.classList.toggle('starred', !!marker.starred);
+                    dot.setAttribute('aria-pressed', marker.starred ? 'true' : 'false');
                 } catch {}
+                if (dot === cursor) {
+                    cursor = cursor.nextElementSibling;
+                } else {
+                    this.ui.trackContent.insertBefore(dot, cursor || null);
+                }
             }
         }
         if (localVersion !== this.markersVersion) return; // stale pass, abort
-        if (frag.childNodes.length) this.ui.trackContent.appendChild(frag);
         this.visibleRange = { start, end };
-        // keep slider in sync with timeline scroll
-        this.updateSlider();
     }
 
     lowerBound(arr, x) {
@@ -2440,7 +3522,7 @@ class TimelineManager {
         const r = Math.max(0, Math.min(1, st / range));
         const top = Math.round(r * maxTop);
         this.ui.sliderHandle.style.height = `${handleH}px`;
-        this.ui.sliderHandle.style.top = `${top}px`;
+        this.ui.sliderHandle.style.transform = `translateY(${top}px)`;
         try {
             this.ui.slider.classList.add('visible');
             this.ui.slider.style.opacity = '';
@@ -2464,27 +3546,37 @@ class TimelineManager {
     }
 
     handleSliderDrag(e) {
-        if (!this.sliderDragging || !this.ui.timelineBar || !this.ui.track) return;
+        if (!this.sliderDragging || !this.ui.timelineBar || !this.ui.track || !this.ui.slider) return;
+        try { e.preventDefault(); } catch {}
         const barRect = this.ui.timelineBar.getBoundingClientRect();
         const barH = barRect.height || 0;
-        const railLen = parseFloat(this.ui.slider.style.height || '0') || Math.max(120, Math.min(240, Math.floor(barH * 0.45)));
+        const railRect = this.ui.slider.getBoundingClientRect();
+        const railLen = railRect.height || Math.max(120, Math.min(240, Math.floor(barH * 0.45)));
         const handleH = this.ui.sliderHandle.getBoundingClientRect().height || 22;
         const maxTop = Math.max(0, railLen - handleH);
         const delta = e.clientY - this.sliderStartClientY;
-        let top = Math.max(0, Math.min(maxTop, (this.sliderStartTop + delta) - (parseFloat(this.ui.slider.style.top) || 0)));
+        const top = Math.max(0, Math.min(maxTop, this.sliderStartOffset + delta));
         const r = (maxTop > 0) ? (top / maxTop) : 0;
         const range = Math.max(1, this.contentHeight - barH);
         this.ui.track.scrollTop = Math.round(r * range);
         this.updateVirtualRangeAndRender();
         this.showSlider();
-        this.updateSlider();
     }
 
     endSliderDrag(e) {
         this.sliderDragging = false;
-        try { window.removeEventListener('pointermove', this.onSliderMove); } catch {}
+        if (this.onSliderMove) {
+            try { window.removeEventListener('pointermove', this.onSliderMove); } catch {}
+        }
+        if (this.onSliderUp) {
+            try { window.removeEventListener('pointerup', this.onSliderUp); } catch {}
+        }
+        if (this.onSliderCancel) {
+            try { window.removeEventListener('pointercancel', this.onSliderCancel); } catch {}
+        }
         this.onSliderMove = null;
         this.onSliderUp = null;
+        this.onSliderCancel = null;
         this.hideSliderDeferred();
     }
 
@@ -2494,7 +3586,7 @@ class TimelineManager {
         const vw = window.innerWidth;
         const arrowOut = this.getCSSVarNumber(tip, '--timeline-tooltip-arrow-outside', 6);
         const baseGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-visual', 12);
-        const boxGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-box', 8);
+        const boxGap = this.getCSSVarNumber(tip, '--timeline-tooltip-gap-box', 6);
         const gap = baseGap + Math.max(0, arrowOut) + Math.max(0, boxGap);
         const viewportPad = 8;
         const maxW = this.getCSSVarNumber(tip, '--timeline-tooltip-max', 288);
@@ -2525,59 +3617,90 @@ class TimelineManager {
 
     truncateToThreeLines(text, targetWidth, wantLayout = false) {
         try {
-            if (!this.measureEl || !this.ui.tooltip) return wantLayout ? { text, height: 0 } : text;
+            if (!this.measureEl || !this.ui.tooltip) return wantLayout ? { text, width: targetWidth, height: 0 } : text;
+            const raw = String(text || '').replace(/\s+/g, ' ').trim();
+            const widthPx = Math.max(0, Math.floor(targetWidth));
+            const cacheKey = `${widthPx}\u0000${raw}`;
+            const cached = this.truncateCache.get(cacheKey);
+            if (cached) {
+                return wantLayout ? cached : cached.text;
+            }
             const tip = this.ui.tooltip;
             const lineH = this.getCSSVarNumber(tip, '--timeline-tooltip-lh', 18);
             const padY = this.getCSSVarNumber(tip, '--timeline-tooltip-pad-y', 10);
             const borderW = this.getCSSVarNumber(tip, '--timeline-tooltip-border-w', 1);
+            const singleLineH = Math.round(lineH + 2 * padY + 2 * borderW);
             const maxH = Math.round(3 * lineH + 2 * padY + 2 * borderW);
             const ell = '…';
             const el = this.measureEl;
-            el.style.width = `${Math.max(0, Math.floor(targetWidth))}px`;
+            el.style.width = `${widthPx}px`;
 
             // fast path: full text fits within 3 lines
-            el.textContent = String(text || '').replace(/\s+/g, ' ').trim();
+            el.textContent = raw;
             let h = el.offsetHeight;
+            let result;
             if (h <= maxH) {
-                return wantLayout ? { text: el.textContent, height: h } : el.textContent;
-            }
-
-            // binary search longest prefix that fits
-            const raw = el.textContent;
-            let lo = 0, hi = raw.length, ans = 0;
-            while (lo <= hi) {
-                const mid = (lo + hi) >> 1;
-                el.textContent = raw.slice(0, mid).trimEnd() + ell;
+                let fittedW = widthPx;
+                // Shrink-wrap single-line tooltips so short prompts don't render
+                // as wide empty boxes overlapping ChatGPT's composer controls.
+                if (h <= singleLineH + 2) {
+                    el.style.width = 'max-content';
+                    el.style.maxWidth = `${widthPx}px`;
+                    const naturalW = Math.ceil(el.getBoundingClientRect().width) + 2;
+                    el.style.maxWidth = 'none';
+                    fittedW = Math.max(40, Math.min(widthPx, naturalW));
+                    el.style.width = `${fittedW}px`;
+                    h = el.offsetHeight;
+                }
+                result = { text: raw, width: fittedW, height: h };
+            } else {
+                // binary search longest prefix that fits
+                let lo = 0, hi = raw.length, ans = 0;
+                while (lo <= hi) {
+                    const mid = (lo + hi) >> 1;
+                    el.textContent = raw.slice(0, mid).trimEnd() + ell;
+                    h = el.offsetHeight;
+                    if (h <= maxH) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+                }
+                const out = (ans >= raw.length) ? raw : (raw.slice(0, ans).trimEnd() + ell);
+                el.textContent = out;
                 h = el.offsetHeight;
-                if (h <= maxH) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+                result = { text: out, width: widthPx, height: Math.min(h, maxH) };
             }
-            const out = (ans >= raw.length) ? raw : (raw.slice(0, ans).trimEnd() + ell);
-            el.textContent = out;
-            h = el.offsetHeight;
-            return wantLayout ? { text: out, height: Math.min(h, maxH) } : out;
+            if (this.truncateCache.size >= 500) this.truncateCache.clear();
+            this.truncateCache.set(cacheKey, result);
+            return wantLayout ? result : result.text;
         } catch {
-            return wantLayout ? { text, height: 0 } : text;
+            return wantLayout ? { text, width: targetWidth, height: 0 } : text;
         }
     }
 
-    scheduleScrollSync() {
+    scheduleScrollSync(fromScroll = false) {
+        if (fromScroll) this._pendingScrollReveal = true;
         if (this.scrollRafId !== null) return;
         this.scrollRafId = requestAnimationFrame(() => {
             this.scrollRafId = null;
-            // Sync long-canvas scroll and virtualized dots before computing active
-            this.syncTimelineTrackToMain();
+            const shouldReveal = Boolean(this._pendingScrollReveal);
+            this._pendingScrollReveal = false;
+            this.recordMountedTurnHeights();
+            // Read mounted marker positions ONCE per frame and share across sync + active check
+            const pairs = this.scrollContainer ? this.getMountedMarkerPairs() : [];
+            this.syncTimelineTrackToMain(pairs);
             this.updateVirtualRangeAndRender();
-            this.computeActiveByScroll();
+            this.computeActiveByScroll(pairs);
             this.updateSlider();
+            this.updateCustomScrollbar();
+            if (shouldReveal) this.revealCustomScrollbar();
         });
     }
 
-    computeActiveByScroll() {
+    computeActiveByScroll(cachedPairs = null) {
         if (!this.scrollContainer || this.markers.length === 0) return;
         const nowCheck = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         if (nowCheck < (this.suppressActiveUntil || 0)) return;
         const scrollTop = this.scrollContainer.scrollTop;
-        const ref = this.getActiveReferenceY(scrollTop);
+        const focusOffset = this.getScrollFocusOffset();
+        const ref = scrollTop + focusOffset + 2;
         if (this.activeTargetHoldId && this.activeTurnId === this.activeTargetHoldId &&
             nowCheck < (this.activeTargetHoldUntil || 0)) {
             const held = this.markerMap.get(this.activeTargetHoldId);
@@ -2590,22 +3713,33 @@ class TimelineManager {
             this.activeTargetHoldUntil = 0;
         }
         const maxScroll = Math.max(0, this.scrollContainer.scrollHeight - this.scrollContainer.clientHeight);
+        const atTop = scrollTop <= 2;
         const atBottom = maxScroll > 2 && scrollTop >= maxScroll - 2;
         let activeId;
-        if (atBottom) {
+        if (atTop) {
+            activeId = this.markers[0].id;
+        } else if (atBottom) {
             // The last prompt may be below the focus line because scrollTop is
             // clamped at the bottom. Without this, the highlight falls back to
             // the second-to-last marker right after jumping to the last one.
             activeId = this.markers[this.markers.length - 1].id;
         } else {
-            const pairs = this.getMountedMarkerPairs();
+            const pairs = cachedPairs || this.getMountedMarkerPairs(null, focusOffset);
             if (!pairs.length) return;
-            const positions = pairs.map(pair => pair.position);
-            const activeIndex = InitialJumpUtils.selectActiveIndex({
-                positions,
-                referenceY: ref
-            });
-            activeId = pairs[activeIndex]?.marker.id || this.activeTurnId;
+            const firstPair = pairs[0];
+            if (ref < firstPair.position && firstPair.markerIndex > 0) {
+                // In virtualized mode, if the top-most mounted marker is still
+                // below the focus line, the user is reading the preceding turn's
+                // response rather than this future turn.
+                activeId = this.markers[firstPair.markerIndex - 1]?.id || firstPair.marker.id;
+            } else {
+                const positions = pairs.map(pair => pair.position);
+                const activeIndex = InitialJumpUtils.selectActiveIndex({
+                    positions,
+                    referenceY: ref
+                });
+                activeId = pairs[activeIndex]?.marker.id || this.activeTurnId;
+            }
         }
         if (this.activeTurnId !== activeId) {
             const now = nowCheck;
@@ -2679,8 +3813,8 @@ class TimelineManager {
     destroy() {
         try { this.mutationObserver?.disconnect(); } catch {}
         try { this.resizeObserver?.disconnect(); } catch {}
-        try { this.intersectionObserver?.disconnect(); } catch {}
-        this.visibleUserTurns.clear();
+        try { this.themeObserver?.disconnect(); } catch {}
+        this.themeObserver = null;
         if (this.ui.timelineBar && this.onTimelineBarClick) {
             try { this.ui.timelineBar.removeEventListener('click', this.onTimelineBarClick); } catch {}
         }
@@ -2695,6 +3829,9 @@ class TimelineManager {
             }
             this.onUserInterrupt = null;
         }
+        if (this.onWindowBlur) { try { window.removeEventListener('blur', this.onWindowBlur); } catch {} this.onWindowBlur = null; }
+        if (this.onPageHide) { try { window.removeEventListener('pagehide', this.onPageHide); } catch {} this.onPageHide = null; }
+        if (this.onVisibilityChange) { try { document.removeEventListener('visibilitychange', this.onVisibilityChange); } catch {} this.onVisibilityChange = null; }
         try { this.ui.timelineBar?.removeEventListener('pointerdown', this.onPointerDown); } catch {}
         try { window.removeEventListener('pointermove', this.onPointerMove); } catch {}
         try { window.removeEventListener('pointerup', this.onPointerUp); } catch {}
@@ -2717,7 +3854,13 @@ class TimelineManager {
             this.onBarEnter = this.onBarLeave = this.onSliderEnter = this.onSliderLeave = null;
         }
         try { this.ui.sliderHandle?.removeEventListener('pointerdown', this.onSliderDown); } catch {}
-        try { window.removeEventListener('pointermove', this.onSliderMove); } catch {}
+        try { this.ui.slider?.removeEventListener('pointerdown', this.onSliderRailDown); } catch {}
+        if (this.onSliderMove) { try { window.removeEventListener('pointermove', this.onSliderMove); } catch {} }
+        if (this.onSliderUp) { try { window.removeEventListener('pointerup', this.onSliderUp); } catch {} }
+        if (this.onSliderCancel) { try { window.removeEventListener('pointercancel', this.onSliderCancel); } catch {} }
+        this.onSliderDown = this.onSliderRailDown = this.onSliderMove = this.onSliderUp = this.onSliderCancel = null;
+        this.truncateCache.clear();
+        this.cachedHeaderOffset = null;
         if (this.onWindowResize) {
             try { window.removeEventListener('resize', this.onWindowResize); } catch {}
         }
@@ -2729,23 +3872,25 @@ class TimelineManager {
             try { cancelAnimationFrame(this.scrollRafId); } catch {}
             this.scrollRafId = null;
         }
-        this.cancelSmoothScroll();
-        this.cancelScrollCorrection();
-        this.cancelInitialJumpReadinessWatch();
+        if (this.stableHeightRafId !== null) {
+            try { cancelAnimationFrame(this.stableHeightRafId); } catch {}
+            this.stableHeightRafId = null;
+        }
+        try { this.scrollContainerResizeObserver?.disconnect(); } catch {}
+        this.scrollContainerResizeObserver = null;
+        try { this.turnHeightObserver?.disconnect(); } catch {}
+        this.turnHeightObserver = null;
+        this.observedTurnElements.clear();
+        this.removeCustomScrollbar();
+        try {
+            const strayScrollbar = document.querySelector('.chatgpt-tl-scrollbar');
+            if (strayScrollbar) strayScrollbar.remove();
+        } catch {}
+        this.releaseNativeScrollbarHide();
         this.cancelVirtualJump();
         this.activeTargetHoldId = null;
         this.activeTargetHoldUntil = 0;
-        if (this.scrollContainer && this.virtualAnchorLockCount > 0) {
-            try {
-                if (this.virtualAnchorRestore) {
-                    this.scrollContainer.style.overflowAnchor = this.virtualAnchorRestore;
-                } else {
-                    this.scrollContainer.style.removeProperty('overflow-anchor');
-                }
-            } catch {}
-        }
-        this.virtualAnchorLockCount = 0;
-        this.virtualAnchorRestore = null;
+        this.unlockVirtualAnchoring(true);
         if (this.threadRetryTimer) {
             try { clearTimeout(this.threadRetryTimer); } catch {}
             this.threadRetryTimer = null;
@@ -2771,14 +3916,19 @@ class TimelineManager {
         this.markers = [];
         this.mountedMarkers = [];
         this.markerMap.clear();
+        this.markerByTurnElKey.clear();
+        this.measuredTurnHeights.clear();
+        this.stablePrefixOffsets = [];
+        this.stableTurnHeights = [];
+        this.stableHeightTarget = 0;
+        this.stableHeightDisplay = 0;
+        this.cachedContentWidth = 0;
         this.fullThread = [];
         this.fullThreadSignature = '';
         this.summaryCache.clear();
         this.activeTurnId = null;
         this.scrollContainer = null;
         this.conversationContainer = null;
-        this.initialJumpMetrics = null;
-        this.pendingInitialJump = null;
         this.onTimelineBarClick = null;
         this.onTimelineBarOver = null;
         this.onTimelineBarOut = null;
@@ -2860,10 +4010,9 @@ class TimelineManager {
 
 // --- Entry Point and SPA Navigation Handler ---
 let timelineManagerInstance = null;
-let currentUrl = location.href;
+let currentPathname = location.pathname;
 let initTimerId = null;            // cancellable delayed init
-let pageObserver = null;           // page-level MutationObserver (managed)
-let routeCheckIntervalId = null;   // lightweight href polling fallback
+let routeCheckIntervalId = null;   // lightweight pathname polling fallback
 let routeListenersAttached = false;
 let timelineActive = true;         // global on/off
 let providerEnabled = true;        // per-provider on/off (chatgpt)
@@ -2887,8 +4036,8 @@ function attachRouteListenersOnce() {
     // Lightweight polling fallback for pushState-driven SPA changes
     try {
         routeCheckIntervalId = setInterval(() => {
-            if (location.href !== currentUrl) handleUrlChange();
-        }, 800);
+            if (location.pathname !== currentPathname) handleUrlChange();
+        }, 400);
     } catch {}
 }
 
@@ -2900,11 +4049,6 @@ function detachRouteListeners() {
     try { if (routeCheckIntervalId) { clearInterval(routeCheckIntervalId); routeCheckIntervalId = null; } } catch {}
 }
 
-function cleanupGlobalObservers() {
-    try { pageObserver?.disconnect(); } catch {}
-    pageObserver = null;
-}
-
 function initializeTimeline() {
     if (timelineManagerInstance) {
         try { timelineManagerInstance.destroy(); } catch {}
@@ -2913,14 +4057,15 @@ function initializeTimeline() {
     // Remove any leftover UI before creating a new instance
     try { document.querySelector('.chatgpt-timeline-bar')?.remove(); } catch {}
     try { document.querySelector('.timeline-left-slider')?.remove(); } catch {}
+    try { document.querySelector('.chatgpt-tl-scrollbar')?.remove(); } catch {}
     try { document.getElementById('chatgpt-timeline-tooltip')?.remove(); } catch {}
     timelineManagerInstance = new TimelineManager();
     timelineManagerInstance.init().catch(err => console.error("Timeline initialization failed:", err));
  }
 
 function handleUrlChange() {
-    if (location.href === currentUrl) return;
-    currentUrl = location.href;
+    if (location.pathname === currentPathname) return;
+    currentPathname = location.pathname;
 
     // Cancel any pending init from previous route
     try { if (initTimerId) { clearTimeout(initTimerId); initTimerId = null; } } catch {}
@@ -2930,7 +4075,7 @@ function handleUrlChange() {
         initTimerId = setTimeout(() => {
             initTimerId = null;
             if (isConversationRoute() && (timelineActive && providerEnabled)) initializeTimeline();
-        }, 300);
+        }, 250);
     } else {
         if (timelineManagerInstance) {
             try { timelineManagerInstance.destroy(); } catch {}
@@ -2939,7 +4084,6 @@ function handleUrlChange() {
         try { document.querySelector('.chatgpt-timeline-bar')?.remove(); } catch {}
         try { document.querySelector('.timeline-left-slider')?.remove(); } catch {}
         try { document.getElementById('chatgpt-timeline-tooltip')?.remove(); } catch {}
-        cleanupGlobalObservers();
     }
 }
 
@@ -2947,9 +4091,8 @@ function startWhenConversationReady() {
     if (!hasChatGPTConversationContent()) return false;
     if (isConversationRoute() && (timelineActive && providerEnabled)) { initializeTimeline(); }
     try { initialObserver.disconnect(); } catch {}
-    // Create a single managed pageObserver
-    pageObserver = new MutationObserver(handleUrlChange);
-    try { pageObserver.observe(document.body, { childList: true, subtree: true }); } catch {}
+    // Route changes are tracked via popstate/hashchange + lightweight pathname poll
+    // instead of observing all document.body mutations during streaming.
     attachRouteListenersOnce();
     return true;
 }
